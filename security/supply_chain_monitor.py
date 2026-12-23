@@ -1,6 +1,6 @@
 """Passive Arch Linux package-transaction monitoring.
 
-This module observes completed pacman transactions from /var/log/pacman.log.
+This module observes pacman transactions from /var/log/pacman.log.
 It never runs package-manager commands or automatically blocks upgrades. First
 startup establishes a cursor at EOF so historical installs are not re-reported.
 """
@@ -40,7 +40,7 @@ _SAFE_VERSION = re.compile(r"[^A-Za-z0-9._+~:@<>/-]")
 
 
 class PacmanLogMonitor:
-    """Tail pacman.log safely and emit events only for completed transactions."""
+    """Follow pacman.log, distinguishing completed and interrupted transactions."""
 
     def __init__(
         self,
@@ -107,12 +107,16 @@ class PacmanLogMonitor:
             transaction_start = state.get("transaction_start")
             if transaction_start is not None and not isinstance(transaction_start, str):
                 raise ValueError("invalid transaction_start")
+            skipping = state.get("skip_to_newline", False)
+            if not isinstance(skipping, bool):
+                raise ValueError("invalid line continuation flag")
             self._cursor = {
                 "device": state["device"],
                 "inode": state["inode"],
                 "offset": state["offset"],
                 "transaction_start": transaction_start,
                 "pending": cleaned_pending,
+                "skip_to_newline": skipping,
             }
         except FileNotFoundError:
             self._cursor = None
@@ -151,18 +155,36 @@ class PacmanLogMonitor:
                 except FileNotFoundError:
                     pass
 
-    def _emit(self, event_type: str, actor: str, payload_hash: str, session_id: str):
+    def _emit(self, event_type: str, actor: str, payload_hash: str, session_id: str,
+              disposition: str = "observed"):
         log_security_event(
             event_type=event_type,
             source="pacman_log",
             actor=actor[:256],
             payload_hash=payload_hash,
-            disposition="observed",
+            disposition=disposition,
             session_id=session_id[:128] or "pacman_transaction",
         )
 
+    def _finish_transaction(self, *, incomplete: bool) -> int:
+        """Report the actions already logged, retaining the original session."""
+        pending = self._cursor["pending"]
+        session = self._cursor["transaction_start"]
+        for item in pending:
+            version = _SAFE_VERSION.sub("?", item["version"])[:128]
+            self._emit(
+                f'pacman_package_{item["operation"]}',
+                f'{item["package"]} ({version})',
+                item["payload_hash"],
+                f"pacman:{session}",
+                disposition="incomplete" if incomplete else "observed",
+            )
+        self._cursor["transaction_start"] = None
+        self._cursor["pending"] = []
+        return len(pending)
+
     def _consume_line(self, raw_line: bytes) -> int:
-        """Update transaction state and return count of committed package events."""
+        """Update transaction state and return the number of events emitted."""
         if len(raw_line) > MAX_LINE_BYTES:
             logger.warning("Skipping overlong pacman log line (%d bytes)", len(raw_line))
             return 0
@@ -175,9 +197,11 @@ class PacmanLogMonitor:
         timestamp = timestamp[:64]
 
         if message == "transaction started":
+            # EOF alone is not evidence of interruption. A new start without
+            # a completion or explicit failure ends the previous transaction.
+            emitted = self._finish_transaction(incomplete=True)
             self._cursor["transaction_start"] = timestamp
-            self._cursor["pending"] = []
-            return 0
+            return emitted
 
         if "transaction failed" in message.lower() or "failed to commit transaction" in message.lower():
             self._cursor["transaction_start"] = None
@@ -185,20 +209,7 @@ class PacmanLogMonitor:
             return 0
 
         if message == "transaction completed":
-            pending = list(self._cursor["pending"])
-            session = self._cursor["transaction_start"] or timestamp
-            for item in pending:
-                actor_version = _SAFE_VERSION.sub("?", item["version"])[:128]
-                actor = f'{item["package"]} ({actor_version})'
-                self._emit(
-                    f'pacman_package_{item["operation"]}',
-                    actor,
-                    item["payload_hash"],
-                    f"pacman:{session}",
-                )
-            self._cursor["transaction_start"] = None
-            self._cursor["pending"] = []
-            return len(pending)
+            return self._finish_transaction(incomplete=False)
 
         if not self._cursor["transaction_start"]:
             return 0
@@ -298,8 +309,10 @@ class PacmanLogMonitor:
                     or self._cursor["inode"] != current.st_ino
                     or current.st_size < self._cursor["offset"]
                 )
+                emitted = 0
                 if reset:
                     logger.warning("Pacman log rotated or truncated; resetting read offset")
+                    emitted = self._finish_transaction(incomplete=True)
                     self._cursor = {
                         "device": current.st_dev,
                         "inode": current.st_ino,
@@ -315,7 +328,7 @@ class PacmanLogMonitor:
                 os.lseek(fd, fd_offset, os.SEEK_SET)
                 data = os.read(fd, self.max_bytes_per_poll)
                 if not data:
-                    return 0
+                    return emitted
                 final_newline = data.rfind(b"\n")
                 if final_newline < 0:
                     if len(data) >= self.max_bytes_per_poll:
@@ -323,13 +336,15 @@ class PacmanLogMonitor:
                         # waiting for its newline would stop the monitor for good.
                         logger.warning("Skipping %d bytes of pacman log with no line end", len(data))
                         self._cursor["offset"] = fd_offset + len(data)
+                        self._cursor["skip_to_newline"] = True
                         self._save_cursor()
                     # Otherwise keep the offset until a complete log record arrives.
-                    return 0
+                    return emitted
                 complete = data[:final_newline + 1]
-                lines = complete.splitlines(keepends=True)
-                emitted = 0
-                for raw_line in lines:
+                records = complete
+                if self._cursor.pop("skip_to_newline", False):
+                    records = complete.partition(b"\n")[2]
+                for raw_line in records.splitlines(keepends=True):
                     emitted += self._consume_line(raw_line)
                 self._cursor["offset"] = fd_offset + len(complete)
                 self._cursor["device"] = current.st_dev

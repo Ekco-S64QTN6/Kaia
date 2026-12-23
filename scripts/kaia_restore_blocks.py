@@ -22,6 +22,7 @@ import ipaddress
 import json
 import logging
 import os
+import sqlite3
 import stat
 import sys
 
@@ -90,19 +91,17 @@ def _effective_rule_key(ip: str, protocol: str, port, action: str = "block_ip"):
         # port, or a port with protocol='all', generated an IP-wide DROP rule.
         effective_protocol, effective_port = "all", None
 
-    return (address, effective_protocol, effective_port), {
-        "target_ip": address,
-        "protocol": effective_protocol,
-        "port": effective_port,
-    }
+    # Zero is outside the valid port range and gives IP-wide rules a unique
+    # key even in SQLite, where NULLs in a UNIQUE constraint are distinct.
+    return address, effective_protocol, effective_port or 0
+
 
 def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
     """Reconstruct newest active rules with bounded memory and per-record reads.
 
     A successful unblock is a tombstone for an earlier approved block. Denied
-    or failed operations never change desired state. Older active entries are
-    evicted as soon as the retention limit is exceeded, equivalent to slicing
-    the final active list to the newest max_blocks entries.
+    or failed operations never change desired state. Limit the final result
+    only: later removals can bring an older rule back into the newest set.
     """
     if max_blocks is None:
         max_blocks = MAX_BLOCKS
@@ -115,7 +114,7 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
             f"max_blocks must be an integer between 1 and {HARD_MAX_BLOCKS}"
         )
 
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
         fd = os.open(ledger_path, flags)
     except FileNotFoundError:
@@ -127,7 +126,7 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
 
     active = {}
     malformed = 0
-    evicted = 0
+    spill = None
     try:
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode):
@@ -150,7 +149,7 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
                     continue
                 try:
                     rec = json.loads(line)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     malformed += 1
                     continue
                 if not isinstance(rec, dict):
@@ -172,32 +171,47 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
                 try:
                     if not isinstance(ip, str):
                         raise ValueError("target_ip must be a string")
-                    key, normalized = _effective_rule_key(ip, protocol, port, action)
+                    key = _effective_rule_key(ip, protocol, port, action)
                 except (ValueError, TypeError):
                     malformed += 1
                     continue
 
-                if action == "unblock_ip":
+                if spill is None:
                     active.pop(key, None)
+                    if action == "block_ip":
+                        active[key] = None
+                    if len(active) <= max_blocks:
+                        continue
+                    # Only an overflow needs a private, temporary database.
+                    # Insertion order (rowid) tracks the last block per key.
+                    spill = sqlite3.connect("")
+                    spill.execute("CREATE TABLE rules (ip TEXT, proto TEXT, port INTEGER, UNIQUE(ip, proto, port))")
+                    spill.executemany("INSERT INTO rules VALUES (?,?,?)", active)
+                    active.clear()
+                elif action == "unblock_ip":
+                    spill.execute("DELETE FROM rules WHERE ip=? AND proto=? AND port=?", key)
                 else:
-                    active.pop(key, None)
-                    active[key] = normalized
-                    if len(active) > max_blocks:
-                        active.pop(next(iter(active)))
-                        evicted += 1
+                    spill.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", key)
 
+        if spill is None:
+            keys = list(active)
+        else:
+            keys = spill.execute(
+                "SELECT ip, proto, port FROM rules ORDER BY rowid DESC LIMIT ?", (max_blocks + 1,)
+            ).fetchall()
+            if len(keys) > max_blocks:
+                keys.pop()
+                logger.warning("Active-rule replay limit %d exceeded; older active rules were omitted.", max_blocks)
+            keys.reverse()
     finally:
         if fd >= 0:
             os.close(fd)
+        if spill is not None:
+            spill.close()
 
     if malformed:
         logger.warning("Skipped %d malformed or oversized ledger record(s).", malformed)
-    if evicted:
-        logger.warning(
-            "Active-rule replay limit %d exceeded; older active rules were omitted (%d eviction(s)).",
-            max_blocks, evicted,
-        )
-    return list(active.values())
+    return [{"target_ip": ip, "protocol": proto, "port": port or None} for ip, proto, port in keys]
 
 def main() -> int:
     try:
@@ -213,7 +227,7 @@ def main() -> int:
     logger.info("Restoring blocks from %s", ledger)
     try:
         blocks = collect_blocks(ledger)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, sqlite3.Error) as e:
         logger.error("Could not safely reconstruct firewall state from %s: %s", ledger, e)
         return 1
 

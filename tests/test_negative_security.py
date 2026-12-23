@@ -53,7 +53,7 @@ def send_framed_request(socket_path, flat_payload):
     return json.loads(payload_resp.decode('utf-8'))
 
 @pytest.fixture(scope="module")
-def gate_server():
+def gate_server(tmp_path_factory):
     # Save original configuration
     orig_g_lvl = config.GLOBAL_LATTICE_LEVEL
     orig_w_lvl = config.WORKSPACE_LATTICE_LEVEL
@@ -68,7 +68,7 @@ def gate_server():
 
     security.db.initialize_db()
     gate = PolicyGate()
-    gate.socket_path = config.POLICY_GATE_SOCKET_FALLBACK
+    gate.socket_path = str(tmp_path_factory.mktemp("gate") / "gate.sock")
     gate.start()
     time.sleep(1.0)
     yield gate
@@ -92,6 +92,20 @@ def check_db_blocked():
     row = cursor.fetchone()
     conn.close()
     return row
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_dashboard_client_reads_the_gate_reply_on_a_private_socket(gate_server, monkeypatch, success):
+    from core.gate_client import query_gate_diagnostics
+    from security.host_executor import HostExecutor
+
+    monkeypatch.setattr(config, "POLICY_GATE_SOCKET", gate_server.socket_path)
+    monkeypatch.setattr(
+        HostExecutor, "execute_diagnostics",
+        lambda query_type, args: (success, "rule listing" if success else "", "" if success else "read failed"),
+    )
+    assert query_gate_diagnostics("nft_list") == (success, "rule listing" if success else "read failed")
+
 
 def test_path_traversal(gate_server):
     token = generate_capability_token("write_file", "../../etc/passwd")
@@ -377,6 +391,20 @@ def test_tamper_detector_watches_itself(monkeypatch):
         os.path.join(config.WORKSPACE_DIR, "scripts", "kaia-lockdown.sh"),
     ):
         assert os.path.abspath(required) in watched, f"{required} is not tamper-protected"
+
+
+def test_operator_modules_are_baselined_without_adding_lockdown_triggers(monkeypatch):
+    detector, lockdowns = _detector_with_stubs(monkeypatch)
+    for relative in (
+        "core/gate_client.py", "core/operator_commands.py", "core/kaia_cli.py",
+        "core/utils.py", "core/web_bridge.py", "scripts/kaia_restore_blocks.py",
+        "scripts/kaia_reset_history.py",
+    ):
+        path = os.path.join(config.WORKSPACE_DIR, relative)
+        assert os.path.isfile(path) and path in detector.immutable_files
+        detector._trigger_tamper_alert(path, "Baseline hash mismatch", "changed")
+        assert path in detector._fired
+    assert lockdowns == []
 
 
 def test_tamper_alert_latches_per_state(monkeypatch):

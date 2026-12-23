@@ -40,6 +40,15 @@ class TamperDetector:
             os.path.join(workspace, "core", "config.py"),
             os.path.join(workspace, "kaia_dashboard.py"),
             os.path.join(workspace, "main.py"),
+            # Keep the command paths covered as they move out of the two
+            # entry points. These use the same alert policy as the UIs.
+            os.path.join(workspace, "core", "gate_client.py"),
+            os.path.join(workspace, "core", "operator_commands.py"),
+            os.path.join(workspace, "core", "kaia_cli.py"),
+            os.path.join(workspace, "core", "utils.py"),
+            os.path.join(workspace, "core", "web_bridge.py"),
+            os.path.join(workspace, "scripts", "kaia_restore_blocks.py"),
+            os.path.join(workspace, "scripts", "kaia_reset_history.py"),
             os.path.join(workspace, "scripts", "kaia-lockdown.sh"),
             os.path.join(workspace, "scripts", "kaia-baseline.sh"),
             os.path.join(workspace, "scripts", "install_services.sh"),

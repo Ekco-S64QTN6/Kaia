@@ -46,6 +46,9 @@ except ImportError:
 # Pure reader/evaluator for the gate's published control health; no BCC, no config.
 from security import control_health
 from security import alert_levels
+from core import operator_commands
+from core.utils import read_only_db
+from core.gate_client import query_gate_diagnostics, send_policy_gate_ipc
 
 # Feed level per alert level; panels.js colours ERROR/CRITICAL red, SUCCESS green.
 FEED_LEVEL = {"critical": "CRITICAL", "high": "ERROR", "medium": "WARN", "low": "INFO", "info": "INFO"}
@@ -303,76 +306,12 @@ class LayoutManager:
             title="SYSTEM SECURITY", color_pair=2,
         )
 
-        menu_footer = "[Q]uit [C]lear [P]ause [F]ilter:All/Sec/Net/Hw"
+        menu_footer = "Q quit | F2 clear log | F3 pause | F4 filter | F5 refresh | PgUp/PgDn output"
         self.panes["command"] = Pane(
             y=top_height, x=0, height=cmd_height, width=width,
             title="COMMAND INTERFACE", footer=menu_footer, color_pair=1,
         )
         return True
-
-
-def query_gate_diagnostics(query_type: str, args: list = None) -> Tuple[bool, str]:
-    """Sends a diagnostics query request to the Policy Gate socket."""
-    import socket
-    import json
-    import uuid
-    
-    payload = {
-        "request_id": str(uuid.uuid4()),
-        "action": "diagnostics",
-        "payload": {
-            "query_type": query_type,
-            "args": args or [],
-            "justification": "dashboard updates",
-            "session_id": "dashboard"
-        },
-        "capability_token": None
-    }
-    
-    sockets_to_try = []
-    if HAS_CONFIG:
-        sockets_to_try = [config.POLICY_GATE_SOCKET, config.POLICY_GATE_SOCKET_FALLBACK]
-    else:
-        sockets_to_try = ["/run/kaiacord/policy_gate.sock", "/tmp/policy_gate.sock"]
-        
-    for sock_path in sockets_to_try:
-        if not os.path.exists(sock_path):
-            continue
-        try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(1.0)
-            s.connect(sock_path)
-            
-            payload_bytes = json.dumps(payload).encode('utf-8')
-            header = len(payload_bytes).to_bytes(4, byteorder='big')
-            s.sendall(header + payload_bytes)
-            
-            header_resp = bytearray()
-            while len(header_resp) < 4:
-                p = s.recv(4 - len(header_resp))
-                if not p:
-                    raise RuntimeError("Connection closed")
-                header_resp.extend(p)
-            length = int.from_bytes(header_resp, byteorder='big')
-            
-            payload_resp = bytearray()
-            while len(payload_resp) < length:
-                p = s.recv(length - len(payload_resp))
-                if not p:
-                    raise RuntimeError("Connection closed")
-                payload_resp.extend(p)
-            s.close()
-            
-            resp = json.loads(payload_resp.decode('utf-8'))
-            if resp.get("approved"):
-                exec_res = resp.get("executor_response", {})
-                if exec_res.get("status") == "success":
-                    return True, exec_res.get("stdout", "")
-                return False, exec_res.get("stderr", "Execution failed")
-            return False, resp.get("executor_response", {}).get("message", "Request denied")
-        except Exception:
-            pass
-    return False, "Policy Gate offline"
 
 
 # security.ebpf_telemetry.PRIV_ALERT_EVENTS, without importing BCC into the UI.
@@ -399,43 +338,54 @@ def _parse_ledger_lines(data: bytes) -> List[dict]:
             continue
         try:
             rec = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, RecursionError):
             continue
         if isinstance(rec, dict):
             records.append(rec)
     return records
 
 
-def read_ledger_tail(path: str, max_records: int = 50, max_bytes: int = LEDGER_TAIL_MAX_BYTES) -> List[dict]:
-    """The last ``max_records`` parseable records, reading at most ``max_bytes``.
+def _ledger_chunk(pending: Optional[bytes], data: bytes) -> Tuple[bytes, Optional[bytes]]:
+    """Split JSONL at complete records. None discards through the next newline."""
+    if pending is None:
+        _, sep, data = data.partition(b"\n")
+        if not sep:
+            return b"", None
+    else:
+        data = pending + data
+    complete, _, tail = data.rpartition(b"\n")
+    return complete, tail if len(tail) <= LEDGER_LINE_MAX_BYTES else None
 
-    Refuses a symlinked ledger, like the gate's own readers. Returns [] when the
-    file is absent or unreadable.
-    """
-    try:
-        fd = _open_ledger(path)
-    except OSError:
+
+def _ledger_tail(fd: int, size: int, max_bytes: int) -> Tuple[bytes, Optional[bytes]]:
+    """Read a bounded window on the same descriptor and size used for the cursor."""
+    start = max(0, size - max_bytes)
+    os.lseek(fd, start, os.SEEK_SET)
+    chunks, remaining = [], size - start
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, 256 * 1024))
+        if not chunk:
+            raise OSError("ledger truncated during read")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return _ledger_chunk(None if start else b"", b"".join(chunks))
+
+
+def read_ledger_tail(path: str, max_records: int = 50, max_bytes: int = LEDGER_TAIL_MAX_BYTES) -> List[dict]:
+    """The last complete records in a bounded window of a regular JSONL file."""
+    if max_records <= 0 or max_bytes <= 0:
         return []
     try:
-        st = os.fstat(fd)
-        if not stat_module.S_ISREG(st.st_mode):
-            return []
-        start = max(0, st.st_size - max_bytes)
-        os.lseek(fd, start, os.SEEK_SET)
-        chunks, remaining = [], st.st_size - start
-        while remaining > 0:
-            chunk = os.read(fd, min(remaining, 256 * 1024))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-    finally:
-        os.close(fd)
-    data = b"".join(chunks)
-    if start > 0:
-        # Drop the partial first line the seek landed in.
-        newline = data.find(b"\n")
-        data = data[newline + 1:] if newline >= 0 else b""
+        fd = _open_ledger(path)
+        try:
+            st = os.fstat(fd)
+            if not stat_module.S_ISREG(st.st_mode):
+                return []
+            data, _ = _ledger_tail(fd, st.st_size, max_bytes)
+        finally:
+            os.close(fd)
+    except OSError:
+        return []
     return _parse_ledger_lines(data)[-max_records:]
 
 
@@ -457,7 +407,7 @@ def ledger_token(record: dict) -> Optional[dict]:
             continue
         try:
             token = json.loads(value) if isinstance(value, str) else value
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(token, dict):
             continue
@@ -517,30 +467,25 @@ class LedgerTokenCounter:
             st = os.fstat(fd)
             if not stat_module.S_ISREG(st.st_mode):
                 return self._tally(now)
-            if st.st_ino != self._ino or st.st_size < self._offset:
-                self._reset(st.st_ino)
+            identity = (st.st_dev, st.st_ino)
+            if identity != self._ino or st.st_size < self._offset:
+                self._reset(identity)
             os.lseek(fd, self._offset, os.SEEK_SET)
-            while True:
-                chunk = os.read(fd, 256 * 1024)
+            while self._offset < st.st_size:
+                chunk = os.read(fd, min(256 * 1024, st.st_size - self._offset))
                 if not chunk:
                     break
-                self._offset += len(chunk)
                 self._consume(chunk)
+                self._offset += len(chunk)
+        except OSError:
+            logger.debug("Could not read ledger counters", exc_info=True)
         finally:
             os.close(fd)
         return self._tally(now)
 
     def _consume(self, chunk: bytes) -> None:
-        data = self._pending + chunk
-        cut = data.rfind(b"\n")
-        if cut < 0:
-            # No complete line yet; never buffer more than one maximal line.
-            self._pending = data if len(data) <= LEDGER_LINE_MAX_BYTES else b""
-            return
-        self._pending = data[cut + 1:]
-        if len(self._pending) > LEDGER_LINE_MAX_BYTES:
-            self._pending = b""
-        for record in _parse_ledger_lines(data[:cut]):
+        complete, self._pending = _ledger_chunk(self._pending, chunk)
+        for record in _parse_ledger_lines(complete):
             token = ledger_token(record)
             if token is None or token["id"] in self._seen:
                 continue
@@ -642,11 +587,21 @@ def _get_honeypot_trigger_summary(conn) -> tuple:
     return total_triggers, last_actor, last_timestamp
 
 
+def _recent_block_ips(conn, since: str) -> List[str]:
+    """Five distinct recent block targets without materialising a day of events."""
+    rows = conn.execute("""
+        SELECT actor FROM security_events
+        WHERE type = 'block_ip' AND disposition = 'approved' AND timestamp >= ?
+        GROUP BY actor ORDER BY MAX(timestamp) DESC, actor LIMIT 5
+    """, (since,))
+    return [row[0] for row in rows]
+
+
 class ThreatIntelCollector(threading.Thread):
     """Pane 2: Threat Intelligence data collector."""
     def __init__(self, stop_event: threading.Event) -> None:
         super().__init__(daemon=True, name="threat-intel-collector")
-        self._stop = stop_event
+        self._stop_event = stop_event
         self._lock = threading.Lock()
         self._data = {
             "active_blocks": 0,
@@ -670,7 +625,7 @@ class ThreatIntelCollector(threading.Thread):
 
     def run(self) -> None:
         from security import threat_intel
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             counts, kaia_blocks, gate_offline = self._get_nft_counts()
             
             # Additional connection ping check checking both paths
@@ -684,10 +639,9 @@ class ThreatIntelCollector(threading.Thread):
             for sock_path in socket_paths:
                 if os.path.exists(sock_path):
                     try:
-                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                        s.settimeout(0.5)
-                        s.connect(sock_path)
-                        s.close()
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                            s.settimeout(0.5)
+                            s.connect(sock_path)
                         has_alive_socket = True
                         break
                     except Exception:
@@ -701,24 +655,10 @@ class ThreatIntelCollector(threading.Thread):
             recent_blocks = []
             if os.path.exists(config.SECURITY_DB_PATH):
                 try:
-                    conn = sqlite3.connect(config.SECURITY_DB_PATH, timeout=1.0)
-                    cursor = conn.cursor()
                     threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-                    cursor.execute("""
-                        SELECT actor, timestamp FROM security_events
-                        WHERE type = 'block_ip' AND disposition = 'approved' AND timestamp >= ?
-                        ORDER BY timestamp DESC
-                    """, (threshold,))
-                    rows = cursor.fetchall()
-                    unique_ips = []
-                    for row in rows:
-                        ip = row[0]
-                        if ip not in unique_ips:
-                            unique_ips.append(ip)
-                        if len(unique_ips) >= 5:
-                            break
-                    conn.close()
-                    
+                    with read_only_db(config.SECURITY_DB_PATH) as conn:
+                        unique_ips = _recent_block_ips(conn, threshold)
+
                     for ip in unique_ips:
                         rep = threat_intel.get_ip_reputation(ip)
                         shodan = threat_intel.lookup_internetdb(ip)
@@ -760,13 +700,10 @@ class ThreatIntelCollector(threading.Thread):
             lan_nodes_24h = None
             try:
                 since = (datetime.now(UTC) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                conn = sqlite3.connect(f"file:{config.ASSETS_DB_PATH}?mode=ro", uri=True, timeout=1.0)
-                try:
+                with read_only_db(config.ASSETS_DB_PATH) as conn:
                     lan_nodes_24h = conn.execute(
                         "SELECT COUNT(DISTINCT ip) FROM assets WHERE last_seen >= ?", (since,)).fetchone()[0]
-                finally:
-                    conn.close()
-            except Exception:
+            except sqlite3.Error:
                 pass
 
             # Honeypot triggers
@@ -775,9 +712,8 @@ class ThreatIntelCollector(threading.Thread):
             last_time = "None"
             if os.path.exists(config.SECURITY_DB_PATH):
                 try:
-                    conn = sqlite3.connect(config.SECURITY_DB_PATH)
-                    total_triggers, last_ip, last_time = _get_honeypot_trigger_summary(conn)
-                    conn.close()
+                    with read_only_db(config.SECURITY_DB_PATH) as conn:
+                        total_triggers, last_ip, last_time = _get_honeypot_trigger_summary(conn)
                 except Exception:
                     pass
             honeypot_status = {
@@ -796,14 +732,14 @@ class ThreatIntelCollector(threading.Thread):
                     "lan_nodes_24h": lan_nodes_24h,
                     "honeypot_status": honeypot_status
                 }
-            self._stop.wait(10.0)
+            self._stop_event.wait(10.0)
 
 
 class ContainmentCollector(threading.Thread):
     """Pane 3: Containment & Sentinel data collector."""
     def __init__(self, stop_event: threading.Event) -> None:
         super().__init__(daemon=True, name="containment-collector")
-        self._stop = stop_event
+        self._stop_event = stop_event
         self._lock = threading.Lock()
         self._data = {
             "lattice_str": "",
@@ -823,7 +759,7 @@ class ContainmentCollector(threading.Thread):
             return dict(self._data)
             
     def run(self) -> None:
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             g_lvl = config.GLOBAL_LATTICE_LEVEL
             w_lvl = config.WORKSPACE_LATTICE_LEVEL
             g_idx = config.LATTICE_LEVELS.index(g_lvl) if g_lvl in config.LATTICE_LEVELS else 0
@@ -843,25 +779,24 @@ class ContainmentCollector(threading.Thread):
             
             if os.path.exists(config.SECURITY_DB_PATH):
                 try:
-                    conn = sqlite3.connect(config.SECURITY_DB_PATH, timeout=1.0)
-                    cursor = conn.cursor()
-                    threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-                    cursor.execute("""
-                        SELECT COUNT(*), MAX(timestamp) FROM security_events
-                        WHERE type = 'telemetry_script_sentinel_alert' AND timestamp >= ?
-                    """, (threshold,))
-                    row = cursor.fetchone()
-                    if row and row[0]:
-                        sentinel_alerts = row[0]
+                    with read_only_db(config.SECURITY_DB_PATH) as conn:
+                        cursor = conn.cursor()
+                        threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
                         cursor.execute("""
-                            SELECT actor FROM security_events
+                            SELECT COUNT(*), MAX(timestamp) FROM security_events
                             WHERE type = 'telemetry_script_sentinel_alert' AND timestamp >= ?
-                            ORDER BY timestamp DESC LIMIT 1
                         """, (threshold,))
-                        alert_row = cursor.fetchone()
-                        if alert_row:
-                            last_alert_path = alert_row[0]
-                    conn.close()
+                        row = cursor.fetchone()
+                        if row and row[0]:
+                            sentinel_alerts = row[0]
+                            cursor.execute("""
+                                SELECT actor FROM security_events
+                                WHERE type = 'telemetry_script_sentinel_alert' AND timestamp >= ?
+                                ORDER BY timestamp DESC LIMIT 1
+                            """, (threshold,))
+                            alert_row = cursor.fetchone()
+                            if alert_row:
+                                last_alert_path = alert_row[0]
                 except Exception:
                     pass
             
@@ -869,32 +804,30 @@ class ContainmentCollector(threading.Thread):
             fim_db_path = config.FIM_DB_PATH
             if os.path.exists(fim_db_path):
                 try:
-                    conn = sqlite3.connect(fim_db_path, timeout=1.0)
-                    cursor = conn.cursor()
-                    cursor.execute("""
-                        SELECT timestamp, event_type, pid, comm, path, yara_matches, sha256
-                        FROM fim_events ORDER BY rowid DESC LIMIT 5
-                    """)
-                    rows = cursor.fetchall()
-                    for row in rows:
-                        fim_alerts.append({
-                            "timestamp": row[0], "event_type": row[1], "pid": row[2],
-                            "comm": row[3], "path": row[4], "yara_matches": row[5], "sha256": row[6]
-                        })
-                    conn.close()
+                    with read_only_db(fim_db_path) as conn:
+                        cursor = conn.cursor()
+                        cursor.execute("""
+                            SELECT timestamp, event_type, pid, comm, path, yara_matches, sha256
+                            FROM fim_events ORDER BY rowid DESC LIMIT 5
+                        """)
+                        rows = cursor.fetchall()
+                        for row in rows:
+                            fim_alerts.append({
+                                "timestamp": row[0], "event_type": row[1], "pid": row[2],
+                                "comm": row[3], "path": row[4], "yara_matches": row[5], "sha256": row[6]
+                            })
                 except Exception as e:
                     logger.error(f"Failed to query FIM audit DB: {e}")
 
             alert_counts = {name: 0 for name in alert_levels.LEVELS}
             if os.path.exists(config.SECURITY_DB_PATH):
                 try:
-                    conn = sqlite3.connect(config.SECURITY_DB_PATH, timeout=1.0)
-                    since = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-                    rows = conn.execute(
-                        "SELECT type, COUNT(*) FROM security_events WHERE timestamp >= ? GROUP BY type",
-                        (since,),
-                    ).fetchall()
-                    conn.close()
+                    with read_only_db(config.SECURITY_DB_PATH) as conn:
+                        since = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+                        rows = conn.execute(
+                            "SELECT type, COUNT(*) FROM security_events WHERE timestamp >= ? GROUP BY type",
+                            (since,),
+                        ).fetchall()
                     alert_counts = alert_levels.count_by_level(dict(rows))
                 except Exception:
                     pass
@@ -902,28 +835,27 @@ class ContainmentCollector(threading.Thread):
             privilege_alerts = []
             if os.path.exists(config.SECURITY_DB_PATH):
                 try:
-                    conn = sqlite3.connect(config.SECURITY_DB_PATH, timeout=1.0)
-                    cursor = conn.cursor()
-                    # Only root gains worth an operator's attention, from the last
-                    # 24 h. Routine set-user-ID execs (sudo, su) are recorded as
-                    # privilege_setuid_exec and stay out of the alert count, as do
-                    # pre-2026-11-09 'privilege_escalation' rows, which were
-                    # setuid() syscall attempts (drops included), not gains.
-                    threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-                    cursor.execute(f"""
-                        SELECT actor, timestamp, payload_hash FROM security_events
-                        WHERE type IN ({",".join("?" * len(PRIVILEGE_ALERT_EVENT_TYPES))})
-                          AND timestamp >= ?
-                        ORDER BY timestamp DESC LIMIT 3
-                    """, (*PRIVILEGE_ALERT_EVENT_TYPES, threshold))
-                    rows = cursor.fetchall()
-                    for r in rows:
-                        privilege_alerts.append({
-                            "comm_pid": r[0],
-                            "timestamp": r[1],
-                            "details": r[2]
-                        })
-                    conn.close()
+                    with read_only_db(config.SECURITY_DB_PATH) as conn:
+                        cursor = conn.cursor()
+                        # Only root gains worth an operator's attention, from the last
+                        # 24 h. Routine set-user-ID execs (sudo, su) are recorded as
+                        # privilege_setuid_exec and stay out of the alert count, as do
+                        # pre-2026-11-09 'privilege_escalation' rows, which were
+                        # setuid() syscall attempts (drops included), not gains.
+                        threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+                        cursor.execute(f"""
+                            SELECT actor, timestamp, payload_hash FROM security_events
+                            WHERE type IN ({",".join("?" * len(PRIVILEGE_ALERT_EVENT_TYPES))})
+                              AND timestamp >= ?
+                            ORDER BY timestamp DESC LIMIT 3
+                        """, (*PRIVILEGE_ALERT_EVENT_TYPES, threshold))
+                        rows = cursor.fetchall()
+                        for r in rows:
+                            privilege_alerts.append({
+                                "comm_pid": r[0],
+                                "timestamp": r[1],
+                                "details": r[2]
+                            })
                 except Exception:
                     pass
 
@@ -940,14 +872,14 @@ class ContainmentCollector(threading.Thread):
                     "privilege_alerts": privilege_alerts,
                     "alert_counts_24h": alert_counts,
                 }
-            self._stop.wait(2.0)
+            self._stop_event.wait(2.0)
 
 
 class SystemSecurityCollector(threading.Thread):
     """Pane 4: System Security data collector."""
     def __init__(self, stop_event: threading.Event) -> None:
         super().__init__(daemon=True, name="system-security-collector")
-        self._stop = stop_event
+        self._stop_event = stop_event
         self._lock = threading.Lock()
         self._data = {
             "tokens_active": 0,
@@ -973,7 +905,7 @@ class SystemSecurityCollector(threading.Thread):
         return self._token_counter.counts(config.AUDIT_LOG_PATH)
 
     def run(self) -> None:
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             active, expired, rejected = self._parse_tokens()
             
             success, stdout = query_ruleset()
@@ -1034,7 +966,7 @@ class SystemSecurityCollector(threading.Thread):
                     "lockdown_state": lockdown_state,
                     "control_health": health,
                 }
-            self._stop.wait(5.0)
+            self._stop_event.wait(5.0)
 
 
 class ServiceCollector:
@@ -1459,14 +1391,15 @@ class AuditLogCollector:
         self._split_lock_events: int = 0
         self._split_lock_last_app: str = "None"
         self._split_lock_seen: Set[str] = set()      # dedup keys
-        self._paused: bool = False
+        self._paused_logs: Optional[Tuple[LogEntry, ...]] = None
         self._filter_mode: str = "All"
         self._thread: Optional[threading.Thread] = None
         # State tracking for incremental reads
         self._last_seen_rowid: Optional[int] = None   # None: first poll seeds from the tail
+        self._db_identity = None
         self._ledger_ino = None
         self._ledger_offset: int = 0
-        self._ledger_pending: bytes = b""
+        self._ledger_pending: Optional[bytes] = b""
         self._backlog: bool = False   # set by a poll that returned history, not new events
         # Resolve DB paths
         self._security_db_path: str = ""
@@ -1500,11 +1433,16 @@ class AuditLogCollector:
 
     @property
     def paused(self) -> bool:
-        return self._paused
+        return self._paused_logs is not None
 
     @paused.setter
     def paused(self, value: bool) -> None:
-        self._paused = value
+        # Freeze only the view. Keep collecting into the bounded live buffer.
+        with self._lock:
+            if value and not self.paused:
+                self._paused_logs = tuple(self._logs)
+            elif not value:
+                self._paused_logs = None
 
     @property
     def filter_mode(self) -> str:
@@ -1518,16 +1456,18 @@ class AuditLogCollector:
         """Clear all log data AND LPS state together."""
         with self._lock:
             self._logs.clear()
+            if self.paused:
+                self._paused_logs = ()
             self._lps_timestamps.clear()
             self._lps_peak_history.clear()
 
     def get_data(self) -> Tuple[Tuple[LogEntry, ...], float, float, str, bool]:
         """Returns (logs, lps, lps_scale, filter_mode, paused)."""
         with self._lock:
-            logs = tuple(self._logs)
+            logs = self._paused_logs if self.paused else tuple(self._logs)
             lps = self._calculate_logs_per_second()
             scale = self._calculate_lps_scale(lps)
-            return logs, lps, scale, self._filter_mode, self._paused
+            return logs, lps, scale, self._filter_mode, self.paused
 
     def get_split_lock_data(self) -> Tuple[int, str]:
         """Return current split-lock counters."""
@@ -1576,41 +1516,32 @@ class AuditLogCollector:
     # --- data source: security_events.db ---
 
     def _poll_security_db(self) -> List[LogEntry]:
-        """Read new rows from security_events.db since last poll."""
-        entries = []
-        if not os.path.exists(self._security_db_path):
-            return entries
+        """Seed from the last 50 actual rows, then follow by rowid."""
+        self._backlog = False
         try:
-            conn = sqlite3.connect(self._security_db_path, timeout=1.0)
-            cursor = conn.cursor()
-            
-            # Handle database truncation/purge: reset rowid index if max rowid is less than self._last_seen_rowid
-            cursor.execute("SELECT MAX(rowid) FROM security_events")
-            max_rowid_row = cursor.fetchone()
-            max_rowid = max_rowid_row[0] if max_rowid_row and max_rowid_row[0] is not None else 0
-            if self._last_seen_rowid is None:
-                # First look: show the newest 50 rows as history, not as new events.
-                self._last_seen_rowid = max(0, max_rowid - 50)
-                self._backlog = True
-            elif max_rowid < self._last_seen_rowid:
-                self._last_seen_rowid = 0
-                
-            cursor.execute("""
-                SELECT rowid, timestamp, type, source, actor, payload_hash, disposition, session_id
-                FROM security_events
-                WHERE rowid > ?
-                ORDER BY rowid ASC
-                LIMIT 50
-            """, (self._last_seen_rowid,))
-            rows = cursor.fetchall()
-            for row in rows:
-                rowid, ts, event_type, source, actor, payload_hash, disposition, session_id = row
-                self._last_seen_rowid = rowid
-                
-                entries.append(security_event_entry(ts, event_type, source, actor, payload_hash, disposition))
-            conn.close()
-        except Exception:
-            pass  # Never crash the collector
+            info = os.stat(self._security_db_path)
+            identity = (info.st_dev, info.st_ino)
+            last = self._last_seen_rowid
+            with read_only_db(self._security_db_path) as conn:
+                columns = "rowid, timestamp, type, source, actor, payload_hash, disposition"
+                if (last is None or identity != getattr(self, "_db_identity", None)
+                        or conn.execute("SELECT IFNULL(MAX(rowid),0) FROM security_events").fetchone()[0] < last):
+                    rows = conn.execute(
+                        f"SELECT {columns} FROM security_events ORDER BY rowid DESC LIMIT 50"
+                    ).fetchall()
+                    rows.reverse()
+                    last = 0
+                    self._backlog = True
+                else:
+                    rows = conn.execute(
+                        f"SELECT {columns} FROM security_events WHERE rowid > ? ORDER BY rowid LIMIT 50",
+                        (last,),
+                    ).fetchall()
+        except (OSError, sqlite3.Error):
+            return []
+        entries = [security_event_entry(*row[1:]) for row in rows]
+        self._db_identity = identity
+        self._last_seen_rowid = rows[-1][0] if rows else last
         return entries
 
     # --- data source: audit_ledger.json ---
@@ -1639,36 +1570,36 @@ class AuditLogCollector:
         host). A replaced (rotated) or truncated ledger is followed from its
         start. Backlog is flagged so it does not count as live log rate.
         """
-        entries: List[LogEntry] = []
+        self._backlog = False
         try:
             fd = _open_ledger(self._audit_ledger_path)
+            try:
+                st = os.fstat(fd)
+                if not stat_module.S_ISREG(st.st_mode):
+                    return []
+                identity = (st.st_dev, st.st_ino)
+                if self._ledger_ino is None:
+                    complete, pending = _ledger_tail(fd, st.st_size, LEDGER_TAIL_MAX_BYTES)
+                    offset = st.st_size
+                    self._backlog = True
+                else:
+                    offset, pending = self._ledger_offset, self._ledger_pending
+                    if identity != self._ledger_ino or st.st_size < offset:
+                        offset, pending = 0, b""
+                    os.lseek(fd, offset, os.SEEK_SET)
+                    data = os.read(fd, min(st.st_size - offset, 4 * 1024 * 1024))
+                    complete, pending = _ledger_chunk(pending, data)
+                    offset += len(data)
+            finally:
+                os.close(fd)
         except OSError:
-            return entries
-        try:
-            st = os.fstat(fd)
-            if not stat_module.S_ISREG(st.st_mode):
-                return entries
-            if self._ledger_ino is None:
-                # First look: seed the display from the tail, then follow from EOF.
-                self._ledger_ino, self._ledger_offset = st.st_ino, st.st_size
-                self._backlog = True
-                return [self._ledger_entry(r) for r in read_ledger_tail(self._audit_ledger_path, max_records=50)]
-            if st.st_ino != self._ledger_ino or st.st_size < self._ledger_offset:
-                self._ledger_ino, self._ledger_offset, self._ledger_pending = st.st_ino, 0, b""
-            if st.st_size == self._ledger_offset:
-                return entries
-            os.lseek(fd, self._ledger_offset, os.SEEK_SET)
-            data = os.read(fd, min(st.st_size - self._ledger_offset, 4 * 1024 * 1024))
-            self._ledger_offset += len(data)
-        finally:
-            os.close(fd)
-        data = self._ledger_pending + data
-        cut = data.rfind(b"\n")
-        if cut < 0:
-            self._ledger_pending = data[-LEDGER_LINE_MAX_BYTES:]
-            return entries
-        self._ledger_pending = data[cut + 1:][-LEDGER_LINE_MAX_BYTES:]
-        return [self._ledger_entry(r) for r in _parse_ledger_lines(data[:cut])]
+            return []
+        records = _parse_ledger_lines(complete)
+        if self._backlog:
+            records = records[-50:]
+        entries = [self._ledger_entry(r) for r in records]
+        self._ledger_ino, self._ledger_offset, self._ledger_pending = identity, offset, pending
+        return entries
 
     # --- split-lock detection (preserved from original) ---
 
@@ -1692,29 +1623,27 @@ class AuditLogCollector:
         ledger_tick = 1   # poll both on the first pass, so startup history is ordered together
         while not self._stop.is_set():
             try:
-                new_entries = []
-                new_entries.extend(self._poll_security_db())
+                new_entries = self._poll_security_db()
+                live_count = 0 if self._backlog else len(new_entries)
                 ledger_tick += 1
                 if ledger_tick >= 2:
-                    new_entries.extend(self._poll_audit_ledger())
                     ledger_tick = 0
+                    ledger_entries = self._poll_audit_ledger()
+                    if not self._backlog:
+                        live_count += len(ledger_entries)
+                    new_entries.extend(ledger_entries)
+                    if ledger_entries:
+                        new_entries.sort(key=lambda e: e.iso)
 
-                backlog, self._backlog = self._backlog, False
-                if backlog:
-                    # History from two sources: show it in time order.
-                    new_entries.sort(key=lambda e: e.iso)
                 if new_entries:
                     now = time.time()
                     with self._lock:
-                        if not self._paused:
-                            for entry in new_entries:
-                                self._logs.append(entry)
-                                # History shown at startup is not live activity.
-                                if not backlog:
-                                    self._lps_timestamps.append(now)
-                                self._check_split_lock(entry.message, entry.timestamp)
+                        self._logs.extend(new_entries)
+                        self._lps_timestamps.extend([now] * live_count)
+                        for entry in new_entries:
+                            self._check_split_lock(entry.message, entry.timestamp)
             except Exception:
-                pass  # Never crash the collector
+                logger.exception("Could not update the audit feed")
 
             self._stop.wait(self.AUDIT_POLL_INTERVAL)
 
@@ -1821,6 +1750,7 @@ class KaiamonUI:
         self._cmd_history = []
         self._history_idx = -1
         self._responses = []
+        self._response_scroll = 0
         self._lockdown_pending = False
         self._cmd_stop = threading.Event()
         threading.Thread(target=self._command_worker, daemon=True, name="cmd-worker").start()
@@ -1833,46 +1763,6 @@ class KaiamonUI:
         """Worker thread to process commands asynchronously."""
         from security.policy_gate import generate_capability_token
         
-        def send_pg(action, payload, cap_token):
-            import socket
-            import json
-            import uuid
-            
-            req_id = str(uuid.uuid4())
-            nested = {
-                "request_id": req_id,
-                "action": action,
-                "payload": payload,
-                "capability_token": cap_token
-            }
-            try:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(2.0)
-                s.connect(config.POLICY_GATE_SOCKET)
-                payload_bytes = json.dumps(nested).encode('utf-8')
-                header = len(payload_bytes).to_bytes(4, byteorder='big')
-                s.sendall(header + payload_bytes)
-                
-                header_resp = bytearray()
-                while len(header_resp) < 4:
-                    p = s.recv(4 - len(header_resp))
-                    if not p:
-                        return False, "Connection closed"
-                    header_resp.extend(p)
-                length = int.from_bytes(header_resp, byteorder='big')
-                
-                payload_resp = bytearray()
-                while len(payload_resp) < length:
-                    p = s.recv(length - len(payload_resp))
-                    if not p:
-                        return False, "Connection closed"
-                    payload_resp.extend(p)
-                s.close()
-                resp = json.loads(payload_resp.decode('utf-8'))
-                return resp.get("approved", False), resp.get("executor_response", {})
-            except Exception as e:
-                return False, f"Socket error: {e}"
-
         while not self._cmd_stop.is_set():
             try:
                 cmd_line = self._cmd_queue.get(timeout=0.5)
@@ -1880,205 +1770,30 @@ class KaiamonUI:
                 continue
                 
             cmd_line = cmd_line.strip()
-            if not cmd_line:
+            if not cmd_line and not self._lockdown_pending:
                 continue
                 
             self._add_response(f"> {cmd_line}")
-            
-            try:
-                if self._lockdown_pending:
-                    self._lockdown_pending = False
-                    if cmd_line.lower() in ("y", "yes"):
-                        self._add_response("Initiating Emergency Network Lockdown...")
-                        approved, resp = send_pg("lockdown", {}, None)
-                        if approved:
-                            self._add_response("[SUCCESS] Emergency Lockdown activated.")
-                        else:
-                            msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-                            self._add_response(f"[ERROR] Lockdown failed to trigger: {msg}")
-                    else:
-                        self._add_response("Lockdown aborted.")
+            if self._lockdown_pending:
+                self._lockdown_pending = False
+                if cmd_line.lower() not in ("y", "yes"):
+                    self._add_response("Lockdown aborted.")
                     continue
+                cmd_line = "lockdown"
+            elif cmd_line.lower() == "lockdown":
+                self._lockdown_pending = True
+                self._add_response("Emergency lockdown cuts network access. Continue? [y/N]")
+                continue
+            elif cmd_line.lower() == "clear":
+                self._resp_queue.put(None)
+                continue
 
-                parts = cmd_line.split()
-                cmd = parts[0].lower()
-                args = parts[1:]
-                
-                if cmd == "block" and len(args) >= 1:
-                    ip = args[0]
-                    self._add_response(f"Mitigating threat IP: {ip}...")
-                    token = generate_capability_token("block_ip", ip, duration_seconds=15)
-                    payload = {"target_ip": ip, "protocol": "all", "session_id": "dashboard"}
-                    approved, resp = send_pg("block_ip", payload, token)
-                    if approved:
-                        self._add_response(f"[APPROVED] Firewall updated for IP {ip}.")
-                    else:
-                        msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-                        self._add_response(f"[DENIED] block_ip rejected: {msg}")
-                        
-                elif cmd == "show" and len(args) >= 1 and args[0] == "rules":
-                    self._add_response("Querying host firewall rules...")
-                    payload = {"query_type": "nft_list", "args": [], "justification": "operator query", "session_id": "dashboard"}
-                    approved, resp = send_pg("diagnostics", payload, None)
-                    if approved:
-                        stdout = resp.get("stdout", "")
-                        for line in stdout.splitlines()[:30]:
-                            self._add_response(line)
-                        if len(stdout.splitlines()) > 30:
-                            self._add_response("... (output truncated)")
-                    else:
-                        msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-                        self._add_response(f"[DENIED] show rules rejected: {msg}")
-                        
-                elif cmd == "restart" and len(args) >= 1:
-                    srv = args[0]
-                    self._add_response(f"Restarting service {srv}...")
-                    token = generate_capability_token("restart_service", srv, duration_seconds=15)
-                    payload = {"service_name": srv, "justification": "operator request", "session_id": "dashboard"}
-                    approved, resp = send_pg("restart_service", payload, token)
-                    if approved:
-                        self._add_response(f"[APPROVED] Service {srv} restarted successfully.")
-                    else:
-                        msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-                        self._add_response(f"[DENIED] restart {srv} rejected: {msg}")
-                        
-                elif cmd == "list" and len(args) >= 2 and args[0] == "recent" and args[1] == "blocks":
-                    self._add_response("Querying recent blocked IPs...")
-                    if os.path.exists(config.SECURITY_DB_PATH):
-                        conn = sqlite3.connect(config.SECURITY_DB_PATH)
-                        cursor = conn.cursor()
-                        cursor.execute("""
-                            SELECT actor, timestamp FROM security_events
-                            WHERE type = 'block_ip' AND disposition = 'approved'
-                            ORDER BY timestamp DESC LIMIT 10
-                        """)
-                        rows = cursor.fetchall()
-                        if rows:
-                            for row in rows:
-                                self._add_response(f" - {row[0]} at {row[1]}")
-                        else:
-                            self._add_response("No recent blocks found.")
-                        conn.close()
-                    else:
-                        self._add_response("Security events database not found.")
-                        
-                elif cmd == "check" and len(args) >= 2 and args[0] == "threat":
-                    ip = args[1]
-                    self._add_response(f"Enriching threat intel for IP: {ip}...")
-                    from security import threat_intel
-                    rep = threat_intel.get_ip_reputation(ip)
-                    shodan = threat_intel.lookup_internetdb(ip)
-                    self._add_response(f"Reputation: {rep.get('score', 'unknown')}/100")
-                    if shodan.get("ports"):
-                        self._add_response(f"Open Ports: {shodan.get('ports')}")
-                    if shodan.get("tags"):
-                        self._add_response(f"Shodan Tags: {shodan.get('tags')}")
-                    if shodan.get("vulns"):
-                        self._add_response(f"Vulnerabilities ({len(shodan['vulns'])} total):")
-                        for cve_id in shodan["vulns"][:3]:
-                            details = threat_intel.lookup_cve_details(cve_id)
-                            cvss = details.get("cvss", "N/A")
-                            desc = str(details.get("details", ""))[:80]
-                            self._add_response(f"  • {cve_id} — CVSS: {cvss} — {desc}")
-                        if len(shodan["vulns"]) > 3:
-                            self._add_response(f"  ... and {len(shodan['vulns']) - 3} more")
-                        
-                elif cmd == "show" and len(args) >= 3 and args[0] == "audit" and args[1] == "--since":
-                    since_str = args[2]
-                    try:
-                        hours = int(since_str.replace("h", ""))
-                        self._add_response(f"Querying audit events in the last {hours} hours...")
-                        if os.path.exists(config.SECURITY_DB_PATH):
-                            conn = sqlite3.connect(config.SECURITY_DB_PATH)
-                            cursor = conn.cursor()
-                            threshold = (datetime.now(UTC) - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
-                            cursor.execute("""
-                                SELECT timestamp, type, actor, disposition FROM security_events
-                                WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT 20
-                            """, (threshold,))
-                            rows = cursor.fetchall()
-                            if rows:
-                                for row in rows:
-                                    self._add_response(f"[{row[0][:19]}] {row[1]} │ {row[2]} │ {row[3]}")
-                            else:
-                                self._add_response("No audit events found in this window.")
-                            conn.close()
-                        else:
-                            self._add_response("Security events database not found.")
-                    except ValueError:
-                        self._add_response("Invalid usage. E.g.: show audit --since 2h")
-                elif cmd == "lockdown":
-                    self._add_response("Are you sure? [y/N]")
-                    self._lockdown_pending = True
-                    
-                elif cmd == "add" and len(args) >= 3 and args[0] == "rule":
-                    name = args[1]
-                    indicator = args[2]
-                    mitre = None
-                    if len(args) >= 4 and args[3].startswith("mitre:"):
-                        mitre = args[3].split(":", 1)[1]
-                        
-                    self._add_response(f"Compiling and validating YARA rule: {name}...")
-                    
-                    token = generate_capability_token("write_file", f"rules/{name}.yar", duration_seconds=30)
-                    payload = {
-                        "rule_name": name,
-                        "author": "Kaia Automated Rule Engine",
-                        "threat_description": f"Operator rule targeting indicator {indicator}",
-                        "target_ioc_indicator": indicator,
-                        "mitre_framework_id": mitre,
-                        "session_id": "dashboard"
-                    }
-                    approved, resp = send_pg("add_rule", payload, token)
-                    if approved:
-                        self._add_response(f"[APPROVED] YARA rule {name} validated and active.")
-                    else:
-                        msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-                        self._add_response(f"[DENIED] add rule failed: {msg}")
-
-                elif cmd == "show" and len(args) >= 1 and args[0] == "assets":
-                    self._add_response("Querying passive LAN assets...")
-                    try:
-                        from security.network_discovery import PassiveDiscoveryEngine
-                        discovery = PassiveDiscoveryEngine.get_instance()
-                        assets = discovery.get_recent_assets(20)
-                        if assets:
-                            for a in assets:
-                                self._add_response(f" • {a['ip']:<15} {a['mac']} │ {a['vendor']} │ {a['detection_vector']} │ Last: {a['last_seen']}")
-                        else:
-                            self._add_response("No LAN assets discovered yet.")
-                    except Exception as e:
-                        self._add_response(f"Error querying assets: {e}")
-
-                elif cmd == "show" and len(args) >= 2 and args[0] == "fim" and args[1] == "alerts":
-                    self._add_response("Querying recent FIM alerts...")
-                    fim_db_path = config.FIM_DB_PATH
-                    if os.path.exists(fim_db_path):
-                        try:
-                            conn = sqlite3.connect(fim_db_path, timeout=1.0)
-                            cursor = conn.cursor()
-                            cursor.execute("""
-                                SELECT timestamp, event_type, pid, comm, path, yara_matches, sha256
-                                FROM fim_events ORDER BY rowid DESC LIMIT 10
-                            """)
-                            rows = cursor.fetchall()
-                            if rows:
-                                for row in rows:
-                                    lbl = f" [{row[0][:19]}] {row[1].upper()} │ {os.path.basename(row[4])} │ {row[3]} (PID {row[2]})"
-                                    if row[5]:
-                                        lbl += f" │ YARA:{row[5]}"
-                                    self._add_response(lbl)
-                            else:
-                                self._add_response("No FIM alerts recorded.")
-                            conn.close()
-                        except Exception as e:
-                            self._add_response(f"Error querying FIM DB: {e}")
-                    else:
-                        self._add_response("FIM audit database not found.")
-                else:
-                    self._add_response(f"Unknown command or arguments: {cmd_line}")
-            except Exception as e:
-                self._add_response(f"Error executing command: {e}")
+            result = operator_commands.dispatch(
+                cmd_line, session_id="dashboard", send=send_policy_gate_ipc,
+                issue=generate_capability_token, diagnostics=query_gate_diagnostics,
+            )
+            for line in result["lines"]:
+                self._add_response(line)
 
     # ==================== Terminal Safety ====================
 
@@ -2173,31 +1888,35 @@ class KaiamonUI:
             ch = self._stdscr.getch()
             if ch == curses.ERR:
                 return True
-            if ch in (ord("q"), ord("Q")):
+            if not self._input_buffer and ch in (ord("q"), ord("Q")):
                 return False
-            elif ch in (ord("c"), ord("C")):
+            elif ch == curses.KEY_F2:
                 self._collector_mgr.log_collector.clear()
-            elif ch in (ord("p"), ord("P")):
+            elif ch == curses.KEY_F3:
                 lc = self._collector_mgr.log_collector
                 lc.paused = not lc.paused
-            elif ch in (ord("f"), ord("F")):
+            elif ch == curses.KEY_F4:
                 lc = self._collector_mgr.log_collector
                 modes = ("All", "Sec", "Net", "Hw")
                 idx = (modes.index(lc.filter_mode) + 1) % len(modes)
                 lc.filter_mode = modes[idx]
-            elif ch in (ord("r"), ord("R")):
+            elif ch == curses.KEY_F5:
                 self._stdscr.clear()
+            elif ch in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+                step = 2 if ch == curses.KEY_PPAGE else -2
+                self._response_scroll = max(0, min(len(self._responses) - 2, self._response_scroll + step))
             elif ch == 27:
                 self._input_buffer = ""
+                self._cmd_queue.put("")  # dismiss any pending confirmation
             elif ch in (10, 13):
-                if self._input_buffer.strip():
-                    cmd = self._input_buffer
+                cmd = self._input_buffer.strip()
+                if cmd:
                     self._cmd_history.append(cmd)
                     if len(self._cmd_history) > 50:
                         self._cmd_history.pop(0)
-                    self._history_idx = -1
-                    self._cmd_queue.put(cmd)
-                    self._input_buffer = ""
+                self._history_idx = -1
+                self._cmd_queue.put(cmd)  # blank Enter means no at [y/N]
+                self._input_buffer = ""
             elif ch in (curses.KEY_BACKSPACE, 127, 8):
                 if len(self._input_buffer) > 0:
                     self._input_buffer = self._input_buffer[:-1]
@@ -2330,7 +2049,7 @@ class KaiamonUI:
         for log in filtered[-l_h:]:
             if ly >= pane.y + pane.height - 1:
                 break
-            if log.level == "ERROR":
+            if log.level in ("ERROR", "CRITICAL"):
                 l_color = curses.color_pair(5) | curses.A_BOLD
             elif log.level == "WARN":
                 l_color = curses.color_pair(4) | curses.A_BOLD
@@ -2561,10 +2280,11 @@ class KaiamonUI:
         self._draw_box(pane)
         cy = pane.y + 1
         cx = pane.x + 2
-        ch = pane.height - 2
+        ch = pane.height - 3  # reserve the last interior row for the prompt
         cw = pane.width - 4
-        
-        fit_responses = self._responses[-ch:]
+
+        end = len(self._responses) - self._response_scroll
+        fit_responses = self._responses[max(0, end - ch):end]
         for line in fit_responses:
             if cy >= pane.y + pane.height - 1:
                 break
@@ -2572,7 +2292,7 @@ class KaiamonUI:
             cy += 1
             
         self._safe_addstr(pane.y + pane.height - 2, cx, " " * cw, curses.color_pair(6))
-        input_str = f"> {self._input_buffer}"
+        input_str = "> " + self._input_buffer[-(cw - 2):]
         self._safe_addstr(pane.y + pane.height - 2, cx, input_str[:cw], curses.color_pair(6) | curses.A_BOLD)
 
     # ==================== Frame Composition ====================
@@ -2593,10 +2313,14 @@ class KaiamonUI:
             while not self._resp_queue.empty():
                 try:
                     line = self._resp_queue.get_nowait()
-                    self._responses.append(line)
-                    if len(self._responses) > 100:
-                        self._responses.pop(0)
-                except Exception:
+                    self._response_scroll = 0
+                    if line is None:
+                        self._responses.clear()
+                    else:
+                        self._responses.append(line)
+                        if len(self._responses) > 100:
+                            self._responses.pop(0)
+                except queue.Empty:
                     break
 
             self._draw_logs_pane(snap)

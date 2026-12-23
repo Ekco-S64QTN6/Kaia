@@ -138,7 +138,8 @@ def test_fim_audit_storage_is_configured_and_legacy_history_is_migrated():
 
     assert 'FIM_DB_PATH = str(STATE_DIR / "fim_audit.db")' in config
     assert "self.db_path = config.FIM_DB_PATH" in fim
-    assert "fim_db_path = config.FIM_DB_PATH" in hud
+    assert "operator_commands.dispatch(" in hud
+    assert "fim_db_path = config.FIM_DB_PATH" in (repo_root / "core/operator_commands.py").read_text()
     assert 'legacy_fim_db="/var/lib/secdaemon/fim_audit.db"' in installer
     assert 'cp -- "$legacy_fim_db" "$fim_db_destination"' in installer
     assert "/var/lib/secdaemon" not in unit

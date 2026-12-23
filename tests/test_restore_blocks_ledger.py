@@ -157,6 +157,17 @@ def test_collect_blocks_skips_oversized_record_and_keeps_reading(tmp_path):
     ] == ["198.51.100.8"]
 
 
+def test_limit_applies_after_later_unblocks_and_reblocks(tmp_path, caplog):
+    ledger = tmp_path / "ledger.json"
+    a, b, c, d = (f"192.0.2.{i}" for i in range(1, 5))
+    rows = [_record(a), _record(b), _record(c), _record(d),
+            _unblock_record(c), _record(b), _unblock_record(d)]
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    blocks = collect_blocks(str(ledger), max_blocks=2)
+    assert [block["target_ip"] for block in blocks] == [a, b]
+    assert "older active rules were omitted" not in caplog.text
+
+
 def test_max_blocks_configuration_is_bounded_and_invalid_values_fall_back(caplog):
     from scripts.kaia_restore_blocks import (
         DEFAULT_MAX_BLOCKS, HARD_MAX_BLOCKS, _parse_max_blocks,

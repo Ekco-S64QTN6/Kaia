@@ -88,6 +88,10 @@ Dashboards, two separate programs:
 ./kaia-hud --install-desktop         # add "Kaia Sentinel" to the application menu
 ```
 
+In the terminal dashboard, type `help` and press Enter. Use Page Up and Page Down to
+review output. F2 clears the log view, F3 pauses or resumes it, F4 cycles filters and
+F5 redraws the screen. Press Q at an empty prompt to quit.
+
 **Deploying for real** — a root-owned copy under `/opt/kaia`, state under `/var/lib/kaia`, a trusted
 baseline, the systemd units — is in [Operations](docs/OPERATIONS.md), with the acceptance tests in
 the [deployment checklist](docs/DEPLOYMENT_CHECKLIST.md).
@@ -98,8 +102,9 @@ The capability-token signing secret is an authorization root; [Operations](docs/
 > files every 30 seconds in the directory the gate was started from (`/opt/kaia` once deployed; the
 > checkout only when the gate runs from it); an edit there while it runs is indistinguishable from an
 > intruder and triggers a lockdown that drops all traffic. Editing a checkout the gate does not run
-> from is safe; deploying it is the stop → `install_services.sh` → start sequence in Operations. `sudo systemctl stop kaia-policy-gate`, edit, then start it to
-> re-baseline. If the network goes down anyway: `sudo ~/kaia-panic-unlock.sh` (see
+> from is safe. For deployment, stop the gate, install, review the deployed changes and
+> record the trusted baseline **before starting the gate**. Follow [Operations](docs/OPERATIONS.md).
+> For emergency recovery use `sudo ~/kaia-panic-unlock.sh` (see
 > [Operations](docs/OPERATIONS.md#if-the-network-goes-down-unexpectedly)).
 
 ## Tests

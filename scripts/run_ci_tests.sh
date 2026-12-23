@@ -5,6 +5,9 @@
 # optional application services.
 set -euo pipefail
 
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PYTHONPATH=".:${PWD}/core${PYTHONPATH:+:${PYTHONPATH}}"
+
 tests=(
   tests/test_ci_workflow.py
   tests/test_config_system_state_paths.py
@@ -14,6 +17,7 @@ tests=(
   tests/test_host_executor_path_containment.py
   tests/test_install_services_security.py
   tests/test_dashboard_fim_state_path.py
+  tests/test_dashboard_commands.py
   tests/test_kaia_cli.py
   tests/test_lockdown_failure_reporting.py
   tests/test_lockdown_script_guards.py

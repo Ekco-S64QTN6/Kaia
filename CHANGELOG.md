@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Code review, 2026-12-23
+
+- The terminal dashboard and HUD share command handling. The terminal accepts complete
+  commands, keeps the latest reply visible and supports Page Up and Page Down. Log
+  controls moved to F2–F5. Pausing keeps new events in the rolling buffer.
+- The CLI checks proposed actions against the gate schemas before confirmation.
+  Clients preserve executor errors and report a lost reply without repeating the request.
+- The audit feed follows partial writes, rotation and replaced databases. The package
+  monitor marks pending changes `incomplete` when a new transaction starts or the log
+  rotates or shrinks. An explicit transaction failure still discards the pending batch.
+- Block replay applies the retention limit after removals. History reset stages the
+  used-token registry and checks for active blocks again after stopping the gate.
+- Tests now use temporary history and private test sockets.
+- **Deployment requires a fresh trusted baseline.** The watchlist includes the shared
+  operator code and both history utilities. See [Operations](docs/OPERATIONS.md).
+
 ### Full review, 2026-11-14
 
 Found by reading the code against the live host's journal and state directory. Each has a regression test; none is deployed yet.

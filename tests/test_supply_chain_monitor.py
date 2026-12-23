@@ -219,3 +219,46 @@ def test_line_longer_than_one_read_does_not_stop_the_monitor(tmp_path, monkeypat
 
     assert sum(monitor.poll_once() for _ in range(4)) == 1
     assert [e["actor"] for e in events if e["event_type"] == "pacman_package_installed"] == ["after-junk (1.0-1)"]
+
+
+def test_interrupted_transaction_is_distinguished_from_its_successor(tmp_path, monkeypatch):
+    log, monitor, events = _started_monitor(tmp_path, monkeypatch)
+    log.write_text(_line("t1", "transaction started") + _line("t2", "installed first (1.0-1)"))
+    assert monitor.poll_once() == 0
+    restarted = PacmanLogMonitor(str(log), monitor.cursor_path)
+    with log.open("a") as f:
+        f.write(_line("t3", "transaction started"))
+        f.write(_line("t4", "installed second (1.0-1)"))
+        f.write(_line("t5", "transaction completed"))
+    assert restarted.poll_once() == 2
+    assert restarted.poll_once() == 0
+    assert [(e["session_id"], e["actor"], e["disposition"]) for e in events
+            if e["event_type"] == "pacman_package_installed"] == [
+        ("pacman:t1", "first (1.0-1)", "incomplete"),
+        ("pacman:t3", "second (1.0-1)", "observed"),
+    ]
+
+
+def test_rotation_preserves_pending_packages_as_incomplete(tmp_path, monkeypatch):
+    log, monitor, events = _started_monitor(tmp_path, monkeypatch)
+    log.write_text(_line("t1", "transaction started") + _line("t2", "removed former (1.0-1)"))
+    assert monitor.poll_once() == 0
+    log.rename(tmp_path / "previous")
+    log.touch()
+    assert monitor.poll_once() == 1
+    assert events[-1]["event_type"] == "pacman_package_removed"
+    assert events[-1]["disposition"] == "incomplete"
+    assert PacmanLogMonitor(str(log), monitor.cursor_path).poll_once() == 0
+
+
+def test_overlong_line_suffix_is_not_an_independent_record_after_restart(tmp_path, monkeypatch):
+    log, monitor, events = _started_monitor(tmp_path, monkeypatch, max_bytes_per_poll=4096)
+    log.write_text(_line("t1", "transaction started"))
+    assert monitor.poll_once() == 0
+    with log.open("a") as f:
+        f.write("x" * 4096 + _line("t2", "installed suffix (1.0-1)"))
+        f.write(_line("t3", "installed actual (1.0-1)"))
+        f.write(_line("t4", "transaction completed"))
+    assert monitor.poll_once() == 0
+    assert PacmanLogMonitor(str(log), monitor.cursor_path).poll_once() == 1
+    assert [e["actor"] for e in events if e["event_type"] == "pacman_package_installed"] == ["actual (1.0-1)"]

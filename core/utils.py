@@ -1,5 +1,8 @@
 import functools
 import logging
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 import requests
 import config
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -80,64 +83,19 @@ def check_ollama_model_availability(model_name: str, fallback_model: Optional[st
         return "", error_msg
 
 
+def read_only_db(path):
+    """Close on every exit path and never create a missing dashboard database."""
+    uri = Path(path).absolute().as_uri() + "?mode=ro"
+    return closing(sqlite3.connect(uri, uri=True, timeout=1.0))
+
+
 def send_to_policy_gate(payload: dict) -> dict:
     """Connects to the Policy Gate Unix socket and executes the secure transaction."""
-    import socket
-    import json
-    import uuid
+    from core.gate_client import request_gate
 
-    # Nest the flat request payload into the required IPC Request Schema
-    request_id = str(uuid.uuid4())
-    nested_payload = {
-        "request_id": request_id,
-        "action": payload.get("action"),
-        "payload": {k: v for k, v in payload.items() if k not in ["action", "capability_token"]},
-        "capability_token": payload.get("capability_token")
-    }
-
-    sockets_to_try = [config.POLICY_GATE_SOCKET, config.POLICY_GATE_SOCKET_FALLBACK]
-    last_err = None
-
-    for sock_path in sockets_to_try:
-        try:
-            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            client.settimeout(5.0)
-            client.connect(sock_path)
-            
-            # Send length-prefixed frame
-            payload_bytes = json.dumps(nested_payload).encode('utf-8')
-            header = len(payload_bytes).to_bytes(4, byteorder='big')
-            client.sendall(header + payload_bytes)
-            
-            # Receive length-prefixed response
-            header_resp = bytearray()
-            while len(header_resp) < 4:
-                packet = client.recv(4 - len(header_resp))
-                if not packet:
-                    raise RuntimeError("Connection closed while reading header")
-                header_resp.extend(packet)
-            length = int.from_bytes(header_resp, byteorder='big')
-            
-            payload_resp = bytearray()
-            while len(payload_resp) < length:
-                packet = client.recv(length - len(payload_resp))
-                if not packet:
-                    raise RuntimeError("Connection closed while reading payload")
-                payload_resp.extend(packet)
-                
-            client.close()
-            nested_response = json.loads(payload_resp.decode('utf-8'))
-            
-            # Unwrap nested response back to the format expected by the caller
-            if not nested_response.get("approved", False):
-                exec_resp = nested_response.get("executor_response", {})
-                msg = exec_resp.get("message") or "Action denied by Policy Gate."
-                return {"status": "denied", "message": msg}
-            else:
-                return nested_response["executor_response"]
-                
-        except Exception as e:
-            last_err = e
-            continue
-
-    raise RuntimeError(f"Policy gate socket connection failed: {last_err}")
+    return request_gate(
+        payload.get("action"),
+        {k: v for k, v in payload.items() if k not in ("action", "capability_token")},
+        payload.get("capability_token"),
+        timeout=5.0,
+    )
