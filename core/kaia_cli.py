@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -13,8 +14,79 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import requests
 import config
 import utils
+from core.gate_client import GateOutcomeUnknown
+from security import schemas
 
 logger = logging.getLogger(__name__)
+
+
+# The gate revalidates every request. Check the proposed shape locally too,
+# so the operator sees exactly the fields that will be submitted.
+_COMMAND_SCHEMAS = {
+    "diagnostics": (schemas.DiagnosticsRequest, "query_type"),
+    "block_ip": (schemas.MitigationRequest, "target_ip"),
+    "unblock_ip": (schemas.UnblockRequest, "target_ip"),
+    "restart_service": (schemas.ServiceControlRequest, "service_name"),
+    "write_file": (schemas.StateModificationRequest, "filepath"),
+    "run_script": (schemas.ScriptExecutionRequest, "script_name"),
+}
+
+
+def validate_command_intent(proposed: dict) -> dict:
+    """Validate a proposal before showing it for operator confirmation."""
+    if not isinstance(proposed, dict) or not isinstance(proposed.get("action"), str):
+        raise ValueError("Expected a JSON object with an action")
+    if proposed["action"] not in _COMMAND_SCHEMAS:
+        raise ValueError("Unsupported command action")
+    schema, target_field = _COMMAND_SCHEMAS[proposed["action"]]
+    # The CLI supplies both fields. Never display or send a model-provided token.
+    request = schema.model_validate(dict(proposed, session_id="sess_default", capability_token=""))
+    target = getattr(request, target_field)
+    if not target.strip() or target.strip() == "*":
+        raise ValueError("A specific command target is required")
+    return request.model_dump(exclude={"capability_token"})
+
+
+def submit_approved_intent(payload: dict) -> str:
+    """Submit an operator-approved request once and report the actual outcome."""
+    from security.db import log_security_event
+    from security.policy_gate import generate_capability_token
+
+    action = payload["action"]
+    _, target_field = _COMMAND_SCHEMAS[action]
+    token = generate_capability_token(action, payload[target_field])
+    try:
+        result = utils.send_to_policy_gate(dict(payload, capability_token=token))
+    except (OSError, GateOutcomeUnknown) as exc:
+        unknown = isinstance(exc, GateOutcomeUnknown)
+        log_security_event(
+            event_type="policy_gate_outcome_unknown" if unknown else "policy_gate_unavailable",
+            source="client", actor="kaiacord",
+            payload_hash=hashlib.sha256(json.dumps(payload).encode()).hexdigest(),
+            disposition="unknown" if unknown else "blocked",
+            session_id=payload["session_id"],
+        )
+        message = ("Policy Gate outcome unknown. Check the audit ledger before retrying."
+                   if unknown else "Policy Gate unavailable. Request was not sent.")
+        print(f"{config.COLOR_RED}{message}{config.COLOR_RESET}")
+        return message
+
+    status = result.get("status")
+    label = "Script" if action == "run_script" else "Action"
+    stdout, stderr = result.get("stdout", ""), result.get("stderr", "")
+    if status == "success":
+        response = f"{label} executed successfully.\nStdout: {stdout}"
+        print(f"{config.COLOR_GREEN}{label} completed.{config.COLOR_RESET}")
+        if stdout:
+            print(f"Stdout:\n{stdout}")
+        if stderr:
+            print(f"{config.COLOR_YELLOW}Stderr:\n{stderr}{config.COLOR_RESET}")
+    else:
+        detail = result.get("message") or stderr or stdout or "no detail"
+        outcome = "denied by Policy Gate" if status == "denied" else "failed"
+        response = f"{label} {outcome}: {detail}"
+        print(f"{config.COLOR_RED}{response}{config.COLOR_RESET}")
+    return response
 
 
 class KaiaCLI:
@@ -426,6 +498,7 @@ class KaiaCLI:
     # Command Generation (Structured Security Intent)
     def generate_command(self, user_query: str) -> Tuple[str, Optional[str]]:
         """Generates a structured security intent JSON payload based on user query using LLM."""
+        services = " | ".join(json.dumps(name) for name in config.SERVICE_RESTART_ALLOWLIST)
         system_prompt = (
             "You are a specialized AI assistant that translates a user's system request into a structured security intent JSON payload to be processed by a host validation gate.\n"
             "You must respond ONLY with a valid JSON object. Do not include any formatting, markdown backticks, or conversational text.\n\n"
@@ -450,7 +523,7 @@ class KaiaCLI:
             "3. Service Control:\n"
             "{\n"
             "  \"action\": \"restart_service\",\n"
-            "  \"service_name\": \"nginx\" | \"postgresql\" | \"ollama\",\n"
+            f'  "service_name": {services},\n'
             "  \"justification\": \"Detailed justification explaining unit health degradation\",\n"
             "  \"session_id\": \"sess_default\"\n"
             "}\n\n"
@@ -489,9 +562,7 @@ class KaiaCLI:
             clean_json = re.sub(r'^```json\s*', '', clean_json)
             clean_json = re.sub(r'\s*```$', '', clean_json)
             
-            # Verify json validity
-            json.loads(clean_json)
-            return clean_json, None
+            return json.dumps(validate_command_intent(json.loads(clean_json))), None
         except Exception as e:
             return "", f"Failed to generate structured intent: {e}"
 

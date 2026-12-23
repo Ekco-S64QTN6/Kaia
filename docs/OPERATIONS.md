@@ -4,7 +4,8 @@ Running, deploying and recovering Kaia on a host. What remains to verify on the 
 
 ## Before editing Kaia's own source
 
-**Stop the Policy Gate before editing Kaia's own source.**
+**Stop the Policy Gate before editing the tree the service runs from.** A separate
+source checkout can be edited and tested while the deployed copy runs.
 
 `security/tamper_detection.py` hashes the core files at startup and re-checks them
 every 30 seconds. Modifying any of them while the daemon is running is — correctly —
@@ -12,10 +13,15 @@ indistinguishable from an intruder patching the security layer, and triggers
 `kaia-lockdown.service`, which flushes nftables and drops **all** traffic on the host.
 
 ```bash
-sudo systemctl stop kaia-policy-gate     # 1. disarm
-#    ... edit, test, commit ...
-sudo systemctl start kaia-policy-gate    # 2. re-baseline against the new state
+sudo systemctl stop kaia-policy-gate
+sudo scripts/install_services.sh
+# Review the deployed changes before trusting them.
+sudo /opt/kaia/scripts/kaia-baseline.sh
+sudo systemctl start kaia-policy-gate
 ```
+
+The installer enables the service for boot. If the baseline step fails, keep the gate
+stopped and disable it before rebooting. Restarting the gate does not update the trusted baseline.
 
 ## Tamper-protected files
 
@@ -28,7 +34,8 @@ Modifying any of these trips the detector:
 | **every** `security/*.py` | **Lockdown** — discovered by glob, so new modules are covered automatically |
 | `scripts/kaia-lockdown.sh` | **Lockdown** |
 | `/etc/systemd/system/kaia-policy-gate.service` | **Lockdown** |
-| `kaia_dashboard.py`, `main.py` | Critical alert + audit event, no lockdown |
+| `kaia_dashboard.py`, `main.py`, `core/{kaia_cli,utils,web_bridge,gate_client,operator_commands}.py` | Critical alert + audit event, no lockdown |
+| `scripts/kaia_restore_blocks.py`, `scripts/kaia_reset_history.py` | Critical alert + audit event, no lockdown |
 
 The detector watches **itself**, `security/db.py`, and `kaia-lockdown.sh` deliberately:
 without that, the cheapest bypass in the system is to neutralise the watchdog first.
@@ -219,13 +226,17 @@ own scope and allowlists.
 
 ### Who issues and verifies tokens
 
-The current Web Bridge command path in `core/web_bridge.py` imports
-`generate_capability_token` from `security/policy_gate.py`. Its operator-command
-dispatcher creates short-lived tokens for firewall block/unblock, service restart and
-emergency lockdown commands, then sends the token in the length-prefixed Unix-socket
-request to the Policy Gate. Those first-party commands currently request a 15-second
-lifetime. The helper's default lifetime is 3,600 seconds; callers that use the default
-must not assume the 15-second HUD lifetime applies.
+The terminal dashboard and Web Bridge share `core/operator_commands.py`. Both use
+`generate_capability_token` from `security/policy_gate.py` to issue a 15-second token
+for each firewall change, rule addition, service restart or emergency lockdown.
+The terminal dashboard asks for confirmation before issuing a lockdown token.
+The conversational CLI asks before signing an intent and uses the helper's default
+3,600-second lifetime.
+
+All three clients use `core/gate_client.py`. They can try the private fallback socket
+if the primary connection fails. Once transmission begins, a timeout or unreadable
+reply leaves the outcome unknown. Check the ledger and the current host state before
+retrying a change.
 
 The token is a JSON string containing:
 
@@ -367,11 +378,16 @@ gate does receive is audited; nothing is summarised or dropped.
 
 ## Starting history fresh
 
-`sudo /usr/bin/python3 scripts/kaia_reset_history.py` archives the event database, the audit
-ledger and the behaviour baselines into `$STATE_DIR/archive/<UTC time>/` (root only) and starts
+`sudo /usr/bin/python3 scripts/kaia_reset_history.py` targets the default state directory
+`/var/lib/kaia` only. It archives the event database, the audit ledger and the behaviour
+baselines into `/var/lib/kaia/archive/<UTC time>/` (root only) and starts
 Kaia on fresh, empty history: for the move from testing to real use. Nothing is deleted, the
 used-token registry is carried over, and it refuses while Kaia has active IP blocks (boot
 replay rebuilds those from the ledger). The behaviour baselines restart their 7-day learning.
+The script checks for blocks again after the gate stops and prepares the replacement
+database and ledger before moving history. A registry copy error aborts the reset.
+If a file move fails, the script tries to restore the originals. If that recovery fails,
+it leaves the gate stopped and prints the archive location for manual recovery.
 
 ## Block persistence
 
@@ -384,8 +400,9 @@ nftables rules are runtime-only. `kaia-restore-blocks.service` reconstructs the
 currently active Kaia-managed blocks from the audit ledger before the Policy Gate
 accepts new requests. Replay folds approved block_ip and unblock_ip events in
 chronological order: a successful unblock is a tombstone for the earlier rule, while
-a later approved re-block restores it. Active-rule memory is bounded to the newest
-configured entries (default 500, maximum 10,000), reads are capped at 16 KiB per
+a later approved re-block restores it. The newest active rules are selected after all
+removals (default 500, maximum 10,000). If a replay exceeds this working set, a temporary
+SQLite database tracks the remaining rules until the ledger ends. Reads are capped at 16 KiB per
 record, and symlinked ledgers are rejected. Malformed or oversized records are skipped
 and logged; the ledger remains append-only and its total growth needs separate monitoring.
 This behavior is covered by ledger tests, but boot-time replay and the live nftables

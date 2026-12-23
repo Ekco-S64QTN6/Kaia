@@ -38,8 +38,7 @@ from sqlalchemy import make_url
 import config
 import database_utils
 import utils
-from utils import send_to_policy_gate
-from kaia_cli import KaiaCLI
+from kaia_cli import KaiaCLI, submit_approved_intent, validate_command_intent
 
 
 # --- Basic Setup ---
@@ -277,8 +276,6 @@ def handle_store_data(state: AppState, content: str) -> str:
 
 
 def handle_command(state: AppState, content: str) -> str:
-    import json
-    import hashlib
     print(f"\n{config.COLOR_BLUE}Kaia (Secure Command Gate):{config.COLOR_RESET}")
     
     # 1. Generate structured intent from query
@@ -295,11 +292,26 @@ def handle_command(state: AppState, content: str) -> str:
         print(f"{config.COLOR_RED}{response}{config.COLOR_RESET}")
         return response
 
-    # Force correct session ID
-    session_id = f"sess_{int(time.time())}"
-    payload["session_id"] = session_id
+    return _confirm_intent(payload)
 
-    # 2. Present proposed structured intent to user
+
+def handle_run_script(state: AppState, content: str) -> str:
+    try:
+        payload = validate_command_intent({
+            "action": "run_script",
+            "script_name": content,
+            "justification": f"Operator requested script execution for: {content}",
+        })
+    except ValueError as exc:
+        message = f"Invalid script request: {exc}"
+        print(f"{config.COLOR_RED}{message}{config.COLOR_RESET}")
+        return message
+    return _confirm_intent(payload)
+
+
+def _confirm_intent(payload: dict) -> str:
+    payload["session_id"] = f"sess_{int(time.time())}"
+    # Sign only after the operator has reviewed the final request.
     print(f"\n{config.COLOR_YELLOW}┌── Proposed Security Policy Intent ──┐{config.COLOR_RESET}")
     print(json.dumps(payload, indent=2))
     print(f"{config.COLOR_YELLOW}└─────────────────────────────────────┘{config.COLOR_RESET}")
@@ -310,128 +322,8 @@ def handle_command(state: AppState, content: str) -> str:
         print(f"{config.COLOR_BLUE}{response}{config.COLOR_RESET}")
         return response
 
-    # 3. Generate signed capability token (Human-in-the-loop operator approval)
-    from security.policy_gate import generate_capability_token
-    action = payload.get("action")
-    if action == "diagnostics":
-        target = payload.get("query_type", "*")
-    elif action == "block_ip":
-        target = payload.get("target_ip", "*")
-    elif action == "restart_service":
-        target = payload.get("service_name", "*")
-    elif action == "write_file":
-        target = payload.get("filepath", "*")
-    elif action == "run_script":
-        target = payload.get("script_name", "*")
-    else:
-        target = "*"
-        
-    token = generate_capability_token(action, target)
-    payload["capability_token"] = token
+    return submit_approved_intent(payload)
 
-    # 4. Transmit payload to Unix socket server (Fail-closed execution)
-    from security.db import log_security_event
-    try:
-        response_dict = send_to_policy_gate(payload)
-    except Exception as e:
-        # Fail closed
-        log_security_event(
-            event_type="policy_gate_unavailable",
-            source="client",
-            actor="kaiacord",
-            payload_hash=hashlib.sha256(intent_json.encode()).hexdigest(),
-            disposition="blocked",
-            session_id=session_id
-        )
-        print(f"{config.COLOR_RED}CRITICAL SECURITY FAULT: Policy gate unavailable. Request blocked.{config.COLOR_RESET}")
-        return "ERROR: Policy gate connection failed (Fail-Closed triggered)."
-
-    # 5. Display execution result
-    status = response_dict.get("status")
-    stdout = response_dict.get("stdout", "")
-    stderr = response_dict.get("stderr", "")
-    if status == "success":
-        response = f"Action executed successfully.\nStdout: {stdout}"
-        print(f"{config.COLOR_GREEN}Action completed.{config.COLOR_RESET}")
-        if stdout: print(f"Stdout:\n{stdout}")
-        if stderr: print(f"{config.COLOR_YELLOW}Stderr:\n{stderr}{config.COLOR_RESET}")
-    elif status == "error":
-        # Approved by the gate but the executor failed. This used to print
-        # "Action executed successfully" whenever there was any output, so a
-        # refused block or a failed restart read as done (and the model was
-        # told so in the conversation history).
-        detail = stderr or response_dict.get("message") or stdout or "no detail"
-        response = f"Action FAILED in the executor: {detail}"
-        print(f"{config.COLOR_RED}{response}{config.COLOR_RESET}")
-        if stdout: print(f"Stdout:\n{stdout}")
-    else:
-        msg = response_dict.get("message", "Unknown denial reason")
-        response = f"Action denied by Policy Gate: {msg}"
-        print(f"{config.COLOR_RED}{response}{config.COLOR_RESET}")
-
-    return response
-
-def handle_run_script(state: AppState, content: str) -> str:
-    script_name = content
-    session_id = f"sess_{int(time.time())}"
-    
-    # 1. Build request payload
-    payload = {
-        "action": "run_script",
-        "script_name": script_name,
-        "justification": f"Operator requested script execution for: {script_name}",
-        "session_id": session_id
-    }
-    
-    print(f"\n{config.COLOR_BLUE}Kaia (Secure Script Sandboxing):{config.COLOR_RESET}")
-    print(f"\n{config.COLOR_YELLOW}┌── Proposed Security Policy Intent ──┐{config.COLOR_RESET}")
-    print(json.dumps(payload, indent=2))
-    print(f"{config.COLOR_YELLOW}└─────────────────────────────────────┘{config.COLOR_RESET}")
-    
-    confirm = input(f"{config.COLOR_YELLOW}Approve execution and issue capability token? (y/N): {config.COLOR_RESET}").lower().strip()
-    if confirm != 'y':
-        response = f"Script execution cancelled: {script_name}"
-        print(f"{config.COLOR_BLUE}{response}{config.COLOR_RESET}")
-        return response
-
-    # 2. Generate signed capability token
-    from security.policy_gate import generate_capability_token
-    token = generate_capability_token("run_script", script_name)
-    payload["capability_token"] = token
-
-    # 3. Transmit to Unix socket policy gate (Fail-closed execution)
-    from security.db import log_security_event
-    import hashlib
-    try:
-        response_dict = send_to_policy_gate(payload)
-    except Exception as e:
-        # Fail closed
-        log_security_event(
-            event_type="policy_gate_unavailable",
-            source="client",
-            actor="kaiacord",
-            payload_hash=hashlib.sha256(json.dumps(payload).encode()).hexdigest(),
-            disposition="blocked",
-            session_id=session_id
-        )
-        print(f"{config.COLOR_RED}CRITICAL SECURITY FAULT: Policy gate unavailable. Request blocked.{config.COLOR_RESET}")
-        return "ERROR: Policy gate connection failed (Fail-Closed triggered)."
-
-    # 4. Display result
-    status = response_dict.get("status")
-    if status == "success" or response_dict.get("stdout") or response_dict.get("stderr"):
-        stdout = response_dict.get("stdout", "")
-        stderr = response_dict.get("stderr", "")
-        response = f"Script executed successfully.\nStdout: {stdout}"
-        print(f"{config.COLOR_GREEN}Script completed inside Bubblewrap sandbox.{config.COLOR_RESET}")
-        if stdout: print(f"Stdout:\n{stdout}")
-        if stderr: print(f"{config.COLOR_YELLOW}Stderr:\n{stderr}{config.COLOR_RESET}")
-    else:
-        msg = response_dict.get("message", "Unknown denial reason")
-        response = f"Script execution denied by Policy Gate: {msg}"
-        print(f"{config.COLOR_RED}{response}{config.COLOR_RESET}")
-
-    return response
 
 def handle_system_status(state: AppState, content: str) -> str:
     status_info = state.cli.get_system_status()
@@ -622,8 +514,11 @@ def generate_action_plan(user_input: str) -> Dict[str, str]:
 
         response = requests.post("http://localhost:11434/api/chat", json=payload, timeout=config.TIMEOUT_SECONDS)
         response.raise_for_status()
-        return json.loads(response.json()["message"]["content"].strip())
-    except (json.JSONDecodeError, requests.RequestException, RuntimeError) as e:
+        plan = json.loads(response.json()["message"]["content"])
+        if not isinstance(plan, dict) or not all(isinstance(plan.get(key), str) for key in ("action", "content")):
+            raise ValueError("Expected an action plan with string action and content")
+        return plan
+    except (ValueError, TypeError, KeyError, requests.RequestException, RuntimeError) as e:
         logger.error(f"Action plan generation failed, falling back to chat: {e}", exc_info=True)
         return {"action": "chat", "content": user_input}
 

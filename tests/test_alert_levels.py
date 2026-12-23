@@ -19,9 +19,10 @@ ROOT = Path(__file__).resolve().parent.parent
 def _emitted_event_types() -> set:
     """Event types the code can record, read from the source."""
     types = set()
-    for path in list((ROOT / "security").glob("*.py")) + [ROOT / "core/web_bridge.py", ROOT / "main.py"]:
+    for path in list((ROOT / "security").glob("*.py")) + list((ROOT / "core").glob("*.py")) + [ROOT / "main.py"]:
         src = path.read_text()
         types |= set(re.findall(r'event_type\s*=\s*"([a-z_]+)"', src))
+        types |= set(re.findall(r'log_security_event\(\s*"([a-z_]+)"', src))
         types |= set(re.findall(r'"(honeypot_(?:canary_read|file_access))"', src))
         types |= set(re.findall(r'\b(?:PRIV_EVENT|EVENT)_[A-Z_]+ = "([a-z_]+)"', src))
         for m in re.finditer(r"_emit\(\s*\"([a-z_]+)\"", src):

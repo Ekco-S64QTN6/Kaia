@@ -19,18 +19,15 @@ import hmac
 import os
 import re
 import secrets
-import sqlite3
 import sys
 import time
 import json
-import uuid
 import socket
-import stat
 import asyncio
 import logging
 import argparse
 import threading
-from datetime import datetime, timezone, timedelta, UTC
+from datetime import datetime, timezone, UTC
 from typing import Dict, Any, List, Optional, Set, Tuple
 
 import aiohttp
@@ -65,6 +62,12 @@ from kaia_dashboard import (
     read_ledger_tail,
     token_expiry,
 )
+from core import operator_commands
+from core.gate_client import (
+    MAX_POLICY_GATE_RESPONSE_BYTES,
+    _is_trusted_policy_gate_fallback_socket,
+    send_policy_gate_ipc,
+)
 from security.policy_gate import generate_capability_token
 
 
@@ -74,7 +77,6 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 TELEMETRY_BROADCAST_INTERVAL_SEC = 0.20  # 5 updates per second
 WS_SEND_TIMEOUT_SEC = 2.0  # a client that cannot take a frame in this time is dropped
-MAX_POLICY_GATE_RESPONSE_BYTES = 4 * 1024 * 1024
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_WS_CLIENTS = 16  # the HUD is one window; this only bounds a local flood
 
@@ -556,402 +558,11 @@ def serialize_snapshot(
 
 # ==================== POLICY GATE COMMAND DISPATCHER ====================
 
-def _is_trusted_policy_gate_fallback_socket(sock_path: str) -> bool:
-    """Accept a fallback only inside a current-user-owned private directory."""
-    try:
-        parent = os.path.dirname(os.path.abspath(sock_path))
-        directory_stat = os.lstat(parent)
-        socket_stat = os.lstat(sock_path)
-    except OSError:
-        return False
-
-    directory_mode = stat.S_IMODE(directory_stat.st_mode)
-    return (
-        stat.S_ISDIR(directory_stat.st_mode)
-        and directory_stat.st_uid == os.geteuid()
-        and not (directory_mode & 0o077)
-        and (directory_mode & 0o300) == 0o300
-        and stat.S_ISSOCK(socket_stat.st_mode)
-        and socket_stat.st_uid == os.geteuid()
-        and socket_stat.st_nlink == 1
-    )
-
-
-def send_policy_gate_ipc(action: str, payload: Dict[str, Any], cap_token: Optional[str] = None) -> Tuple[bool, Any]:
-    """Send a bounded, length-framed request to the trusted Policy Gate socket."""
-    req_id = str(uuid.uuid4())
-    nested = {
-        "request_id": req_id,
-        "action": action,
-        "payload": payload,
-        "capability_token": cap_token,
-    }
-
-    fallback_default = os.path.join(
-        "/tmp", f"kaia-policy-gate-{os.getuid()}", "policy_gate.sock"
-    )
-    if HAS_CONFIG:
-        sockets_to_try = [config.POLICY_GATE_SOCKET, config.POLICY_GATE_SOCKET_FALLBACK]
-    else:
-        sockets_to_try = ["/run/kaiacord/policy_gate.sock", fallback_default]
-
-    last_error = "Policy Gate socket unavailable"
-    for index, sock_path in enumerate(sockets_to_try):
-        if index > 0 and not _is_trusted_policy_gate_fallback_socket(sock_path):
-            # Do not overwrite a specific primary-socket protocol failure with
-            # the expected fact that the fallback socket was unavailable.
-            if last_error == "Policy Gate socket unavailable":
-                last_error = "Untrusted or unavailable fallback socket path"
-            continue
-        if not os.path.exists(sock_path):
-            continue
-        s = None
-        try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(2.5)
-            s.connect(sock_path)
-
-            payload_bytes = json.dumps(nested).encode("utf-8")
-            header = len(payload_bytes).to_bytes(4, byteorder="big")
-            s.sendall(header + payload_bytes)
-
-            header_resp = bytearray()
-            while len(header_resp) < 4:
-                packet = s.recv(4 - len(header_resp))
-                if not packet:
-                    raise RuntimeError("IPC connection closed before response header")
-                header_resp.extend(packet)
-            length = int.from_bytes(header_resp, byteorder="big")
-            if length <= 0 or length > MAX_POLICY_GATE_RESPONSE_BYTES:
-                raise ValueError(
-                    f"Invalid IPC response frame length {length}; maximum is "
-                    f"{MAX_POLICY_GATE_RESPONSE_BYTES} bytes"
-                )
-
-            payload_resp = bytearray()
-            while len(payload_resp) < length:
-                packet = s.recv(min(65536, length - len(payload_resp)))
-                if not packet:
-                    raise RuntimeError("IPC connection closed before response payload")
-                payload_resp.extend(packet)
-
-            response = json.loads(payload_resp.decode("utf-8"))
-            if not isinstance(response, dict):
-                raise ValueError("IPC response must be a JSON object")
-            approved = response.get("approved", False)
-            exec_res = response.get("executor_response", {})
-            return approved, exec_res
-        except Exception as exc:
-            last_error = str(exc)
-            continue
-        finally:
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
-
-    return False, {"message": f"Policy Gate offline or unreachable: {last_error}"}
-
-def show_audit_lines(hours: int, limit: int = 20) -> List[str]:
-    """Newest security events from the last ``hours``, with level and reason. Read-only."""
-    from security import alert_levels
-    db_path = config.SECURITY_DB_PATH if HAS_CONFIG else os.path.join(BASE_DIR, "storage", "security", "security_events.db")
-    since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
-        try:
-            rows = conn.execute(
-                "SELECT timestamp, type, actor, disposition FROM security_events "
-                "WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT ?", (since, limit),
-            ).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error as e:
-        return [f"[ERROR] Cannot read the security event database: {e}"]
-    if not rows:
-        return [f"No security events in the last {hours} h."]
-    lines = [f"Security events, last {hours} h (newest {len(rows)}):"]
-    for ts, event_type, actor, disposition in rows:
-        level, reason = alert_levels.level_of(event_type)
-        lines.append(f"  {str(ts)[:19]}  {level.upper():<8} {event_type}  {str(actor)[:60]}  [{disposition}]  {reason}")
-    return lines
-
-
-def active_block_lines(limit: int = 10) -> List[str]:
-    """Kaia's active blocks, folded from the ledger exactly as boot replay does."""
-    import importlib.util
-    path = os.path.join(BASE_DIR, "scripts", "kaia_restore_blocks.py")
-    try:
-        spec = importlib.util.spec_from_file_location("kaia_restore_blocks", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        blocks = module.collect_blocks(config.AUDIT_LOG_PATH)
-    except Exception as e:
-        return [f"[ERROR] Cannot read the audit ledger: {e}"]
-    if not blocks:
-        return ["No active Kaia blocks recorded in the audit ledger."]
-    lines = [f"Active Kaia blocks (newest {min(limit, len(blocks))} of {len(blocks)}):"]
-    for b in list(reversed(blocks))[:limit]:
-        scope = "all traffic" if b["protocol"] == "all" else f"{b['protocol']}/{b['port']}"
-        lines.append(f"  {b['target_ip']:<40} {scope}")
-    return lines
-
-
 def dispatch_operator_command(cmd_line: str) -> Dict[str, Any]:
-    """
-    Executes an operator command via schema validation and Policy Gate dispatch.
-    Returns structured results for UI terminal display.
-    """
-    raw_cmd = cmd_line.strip()
-    if not raw_cmd:
-        return {"success": False, "command": raw_cmd, "lines": ["Empty command."]}
-
-    parts = raw_cmd.split()
-    cmd = parts[0].lower()
-    args = parts[1:]
-    output_lines: List[str] = []
-
-    try:
-        if cmd == "help":
-            output_lines = [
-                "KAIA CYBER-SENTINEL COMMAND INTERFACE",
-                "=====================================",
-                "  block <ip>                    - Block threat IP via nftables & Policy Gate",
-                "  unblock <ip>                  - Remove IP from firewall block table",
-                "  show rules                    - Inspect active nftables DROP rules",
-                "  show audit [--since <Nh>]     - Query recent security audit records",
-                "  show assets                   - List passive LAN discovered entities",
-                "  show fim alerts               - View file integrity monitoring events",
-                "  check threat <ip>             - Enrich IP via Shodan InternetDB & CVEs",
-                "  restart <service>             - Issue signed restart for allowed service",
-                "  add rule <name> <ioc> [mitre] - Compile and register YARA rule",
-                "  list recent blocks            - View recent 10 firewall mitigations",
-                "  lockdown                      - Initiate emergency network containment",
-                "  status                        - Overview of security daemons and sockets",
-                "  clear                         - Clear command console buffer",
-            ]
-            return {"success": True, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "status":
-            success, stdout = query_gate_diagnostics("nft_list")
-            gate_status = "ONLINE / ACTIVE" if success else "OFFLINE"
-            drop_count = 0
-            if success:
-                drop_count = sum(1 for line in stdout.splitlines() if "drop" in line.lower() or "reject" in line.lower())
-            output_lines.append(f"Policy Gate Status: {gate_status}")
-            output_lines.append(f"Active Firewall Drops: {drop_count} detected")
-            output_lines.append(f"Audit Ledger: {config.AUDIT_LOG_PATH if HAS_CONFIG else 'storage/security/audit_ledger.json'}")
-            return {"success": True, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "block" and len(args) == 1:
-            ip = args[0]
-            token = generate_capability_token("block_ip", ip, duration_seconds=15)
-            payload = {
-                "target_ip": ip,
-                "protocol": "all",
-                "port": None,
-                "justification": "operator requested firewall block",
-                "session_id": "sentinel_ui",
-            }
-            approved, resp = send_policy_gate_ipc("block_ip", payload, token)
-            if approved:
-                output_lines.append(f"[APPROVED] Threat IP {ip} successfully blocked.")
-                detail = resp.get("stdout", "") if isinstance(resp, dict) else ""
-                if detail:
-                    output_lines.append(detail)
-                return {"success": True, "command": raw_cmd, "lines": output_lines}
-            msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-            output_lines.append(f"[DENIED] block_ip rejected: {msg}")
-            return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "block":
-            output_lines.append("Usage: block <ip>")
-            return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "unblock" and len(args) == 1:
-            ip = args[0]
-            token = generate_capability_token("unblock_ip", ip, duration_seconds=15)
-            payload = {
-                "target_ip": ip,
-                "protocol": "all",
-                "port": None,
-                "justification": "operator requested firewall rule removal",
-                "session_id": "sentinel_ui",
-            }
-            approved, resp = send_policy_gate_ipc("unblock_ip", payload, token)
-            if approved:
-                detail = resp.get("stdout", "") if isinstance(resp, dict) else ""
-                output_lines.append(f"[APPROVED] Firewall block for {ip} removed or already absent.")
-                if detail:
-                    output_lines.append(detail)
-                return {"success": True, "command": raw_cmd, "lines": output_lines}
-            msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-            output_lines.append(f"[DENIED] unblock_ip rejected: {msg}")
-            return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "unblock":
-            output_lines.append("Usage: unblock <ip>")
-            return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "show" and len(args) >= 1 and args[0] == "rules":
-            approved, resp = query_gate_diagnostics("nft_list")
-            if approved:
-                lines = resp.splitlines()
-                output_lines.extend(lines[:35])
-                if len(lines) > 35:
-                    output_lines.append(f"... ({len(lines) - 35} lines truncated)")
-                return {"success": True, "command": raw_cmd, "lines": output_lines}
-            else:
-                output_lines.append(f"[ERROR] Failed to query rules: {resp}")
-                return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "show" and len(args) >= 1 and args[0] == "audit":
-            hours = 24
-            if len(args) == 3 and args[1] == "--since" and re.fullmatch(r"[0-9]{1,3}h", args[2]):
-                hours = int(args[2][:-1])
-            elif len(args) != 1:
-                return {"success": False, "command": raw_cmd, "lines": ["Usage: show audit [--since <N>h]  (N up to 168)"]}
-            hours = max(1, min(hours, 168))
-            return {"success": True, "command": raw_cmd, "lines": show_audit_lines(hours)}
-
-        elif cmd == "list" and args == ["recent", "blocks"]:
-            return {"success": True, "command": raw_cmd, "lines": active_block_lines()}
-
-        elif cmd == "add" and len(args) >= 3 and args[0] == "rule":
-            name, ioc = args[1], args[2]
-            mitre = args[3] if len(args) > 3 else None
-            if len(args) > 4:
-                return {"success": False, "command": raw_cmd, "lines": ["Usage: add rule <name> <ioc> [mitre]"]}
-            # The gate verifies this exact scope (write_file on rules/<name>.yar)
-            # and validates every field itself; the console only proposes.
-            token = generate_capability_token("write_file", f"rules/{name}.yar", duration_seconds=15)
-            payload = {
-                "rule_name": name,
-                "target_ioc_indicator": ioc,
-                "threat_description": f"Operator-added IOC rule {name}",
-                "author": "operator (HUD console)",
-                "justification": "operator requested YARA rule",
-                "session_id": "sentinel_ui",
-            }
-            if mitre:
-                payload["mitre_framework_id"] = mitre
-            approved, resp = send_policy_gate_ipc("add_rule", payload, token)
-            msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-            if approved:
-                return {"success": True, "command": raw_cmd, "lines": [f"[APPROVED] {msg}"]}
-            return {"success": False, "command": raw_cmd, "lines": [f"[DENIED] add rule rejected: {msg}"]}
-
-        elif cmd in ("add", "list"):
-            return {"success": False, "command": raw_cmd,
-                    "lines": ["Usage: add rule <name> <ioc> [mitre]  |  list recent blocks"]}
-
-        elif cmd == "show" and len(args) >= 1 and args[0] == "assets":
-            try:
-                from security.network_discovery import PassiveDiscoveryEngine
-                discovery = PassiveDiscoveryEngine.get_instance()
-                assets = discovery.get_recent_assets(20)
-                if assets:
-                    output_lines.append(f"{'IP':<16} {'MAC':<18} {'VENDOR':<16} {'VECTOR':<12} {'LAST SEEN'}")
-                    output_lines.append("-" * 75)
-                    for a in assets:
-                        output_lines.append(f"{a['ip']:<16} {a['mac']:<18} {a.get('vendor', 'Unknown')[:15]:<16} {a.get('detection_vector', 'arp'):<12} {a.get('last_seen', '')}")
-                else:
-                    output_lines.append("No LAN assets discovered yet.")
-                return {"success": True, "command": raw_cmd, "lines": output_lines}
-            except Exception as e:
-                output_lines.append(f"[ERROR] Discovery query failed: {e}")
-                return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "show" and len(args) >= 2 and args[0] == "fim" and args[1] == "alerts":
-            fim_db_path = config.FIM_DB_PATH
-            if os.path.exists(fim_db_path):
-                import sqlite3
-                conn = sqlite3.connect(fim_db_path, timeout=1.0)
-                cursor = conn.cursor()
-                cursor.execute("""
-                    SELECT timestamp, event_type, pid, comm, path, yara_matches
-                    FROM fim_events ORDER BY rowid DESC LIMIT 15
-                """)
-                rows = cursor.fetchall()
-                conn.close()
-                if rows:
-                    for r in rows:
-                        lbl = f"[{r[0][:19]}] {r[1].upper()} | {os.path.basename(r[4])} | {r[3]} (PID {r[2]})"
-                        if r[5]:
-                            lbl += f" [YARA: {r[5]}]"
-                        output_lines.append(lbl)
-                else:
-                    output_lines.append("No FIM integrity alerts recorded.")
-                return {"success": True, "command": raw_cmd, "lines": output_lines}
-            else:
-                output_lines.append(f"FIM audit database ({fim_db_path}) not found.")
-                return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "check" and len(args) >= 2 and args[0] == "threat":
-            import ipaddress
-            try:
-                ip = ipaddress.ip_address(args[1]).compressed
-            except ValueError:
-                return {"success": False, "command": raw_cmd, "lines": ["Usage: check threat <ip>  (not an IP address)"]}
-            from security import threat_intel
-            rep = threat_intel.get_ip_reputation(ip)
-            shodan = threat_intel.lookup_internetdb(ip)
-            output_lines.append(f"Threat Intelligence Report for {ip}:")
-            # An address nobody has rated is not a clean one: the default record
-            # (score 100, "unrated") used to print as "100/100".
-            if rep.get("cached"):
-                output_lines.append(f"  • IP Reputation Score: {rep.get('score', 0)}/100 "
-                                    f"({', '.join(str(t) for t in rep.get('tags', [])) or 'no tags'})")
-            else:
-                output_lines.append("  • IP Reputation: not rated (no local reputation record)")
-            if shodan.get("source") in ("non-global", "invalid"):
-                output_lines.append("  • InternetDB: not queried (private or non-global address)")
-            elif not shodan.get("found"):
-                output_lines.append("  • InternetDB: no record")
-            if shodan.get("ports"):
-                output_lines.append(f"  • Open Ports: {shodan.get('ports')}")
-            if shodan.get("tags"):
-                output_lines.append(f"  • Shodan Tags: {shodan.get('tags')}")
-            if shodan.get("vulns"):
-                output_lines.append(f"  • Vulnerabilities: {len(shodan['vulns'])} CVEs identified")
-                for cve in shodan["vulns"][:3]:
-                    details = threat_intel.lookup_cve_details(cve)
-                    output_lines.append(f"    - {cve} (CVSS {details.get('cvss', 'N/A')}): {str(details.get('details', ''))[:60]}")
-            return {"success": True, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "restart" and len(args) >= 1:
-            srv = args[0]
-            token = generate_capability_token("restart_service", srv, duration_seconds=15)
-            payload = {"service_name": srv, "justification": "sentinel_ui request", "session_id": "sentinel_ui"}
-            approved, resp = send_policy_gate_ipc("restart_service", payload, token)
-            if approved:
-                output_lines.append(f"[APPROVED] Service '{srv}' restart triggered.")
-                return {"success": True, "command": raw_cmd, "lines": output_lines}
-            else:
-                msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-                output_lines.append(f"[DENIED] Restart rejected: {msg}")
-                return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        elif cmd == "lockdown":
-            token = generate_capability_token("diagnostics", "lockdown_confirm", duration_seconds=15)
-            payload = {"query_type": "lockdown_trigger", "args": [], "justification": "operator emergency", "session_id": "sentinel_ui"}
-            approved, resp = send_policy_gate_ipc("lockdown", payload, token)
-            if approved:
-                output_lines.append("[CRITICAL] Emergency Network Lockdown Triggered.")
-                return {"success": True, "command": raw_cmd, "lines": output_lines}
-            else:
-                msg = resp.get("message") if isinstance(resp, dict) else str(resp)
-                output_lines.append(f"[DENIED] Lockdown failed: {msg}")
-                return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-        else:
-            output_lines.append(f"Unknown command: '{raw_cmd}'. Type 'help' for available commands.")
-            return {"success": False, "command": raw_cmd, "lines": output_lines}
-
-    except Exception as e:
-        logger.exception("Error executing command: %s", raw_cmd)
-        return {"success": False, "command": raw_cmd, "lines": [f"Execution error: {e}"]}
+    return operator_commands.dispatch(
+        cmd_line, session_id="sentinel_ui", send=send_policy_gate_ipc,
+        issue=generate_capability_token, diagnostics=query_gate_diagnostics,
+    )
 
 
 # ==================== AIOHTTP WEB BRIDGE SERVER ====================

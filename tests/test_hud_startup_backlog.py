@@ -117,3 +117,76 @@ def test_feed_shows_local_time_and_orders_startup_history(tmp_path, monkeypatch)
     finally:
         monkeypatch.delenv("TZ")
         _time.tzset()
+
+
+def test_first_poll_keeps_a_partially_written_ledger_record(tmp_path):
+    c, ledger = _collector(tmp_path)
+    row = _row(1, "restart_service")
+    ledger.write_text(_row(0) + row[:35])
+    assert len(c._poll_audit_ledger()) == 1
+    with ledger.open("a") as stream:
+        stream.write(row[35:])
+    (entry,) = c._poll_audit_ledger()
+    assert "RESTART_SERVICE" in entry.message
+    assert c._poll_audit_ledger() == []
+
+
+def test_first_poll_does_not_reopen_a_rotating_ledger(tmp_path, monkeypatch):
+    import kaia_dashboard
+    c, ledger = _collector(tmp_path, ledger_lines=1)
+    original = kaia_dashboard._open_ledger
+    replacement = tmp_path / "replacement"
+    replacement.write_text(_row(2, "restart_service"))
+
+    def rotate_after_open(path):
+        fd = original(path)
+        if replacement.exists():
+            os.replace(replacement, ledger)
+        return fd
+
+    monkeypatch.setattr(kaia_dashboard, "_open_ledger", rotate_after_open)
+    entries = c._poll_audit_ledger() + c._poll_audit_ledger()
+    assert len(entries) == 2
+    assert "DIAGNOSTICS" in entries[0].message and "RESTART_SERVICE" in entries[1].message
+
+
+def test_sparse_history_and_replaced_database_are_followed(tmp_path):
+    c, _ = _collector(tmp_path, db_rows=140)
+    with sqlite3.connect(c._security_db_path) as conn:
+        conn.execute("DELETE FROM security_events WHERE rowid % 2 = 0")
+    assert len(c._poll_security_db()) == 50
+    other = tmp_path / "new"
+    other.mkdir()
+    replacement, _ = _collector(other, db_rows=200)
+    os.replace(replacement._security_db_path, c._security_db_path)
+    assert len(c._poll_security_db()) == 50
+    assert c._last_seen_rowid == 200
+    assert c._poll_security_db() == []
+
+
+def test_pause_freezes_display_without_losing_new_events(tmp_path):
+    c, ledger = _collector(tmp_path, db_rows=1)
+    c._logs.extend(c._poll_security_db())
+    c.paused = True
+    ledger.write_text(_row(2, "block_ip"))
+    stop = threading.Event()
+    stop.wait = lambda _: stop.set()
+    c._stop = stop
+    c._run()
+    assert len(c.get_data()[0]) == 1
+    c.paused = False
+    assert len(c.get_data()[0]) == 2
+
+
+def test_late_ledger_history_does_not_hide_live_db_activity(tmp_path):
+    c, _ = _collector(tmp_path, ledger_lines=50)
+    c._poll_security_db()
+    c._backlog = False
+    with sqlite3.connect(c._security_db_path) as conn:
+        conn.execute("INSERT INTO security_events VALUES ('e','2026-11-09T10:01:00Z','block_ip','g','a','','approved','s')")
+    stop = threading.Event()
+    stop.wait = lambda _: stop.set()
+    c._stop = stop
+    c._run()
+    assert len(c._logs) == 51
+    assert len(c._lps_timestamps) == 1

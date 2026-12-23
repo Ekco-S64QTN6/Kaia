@@ -159,3 +159,10 @@ def test_no_reader_loads_the_whole_ledger():
     assert "return self._token_counter.counts(config.AUDIT_LOG_PATH)" in dash
     js = open("core/web/static/js/tokens.js").read()
     assert "token.signature" not in js
+
+
+def test_counter_discards_the_whole_oversized_line_across_chunks():
+    counter = LedgerTokenCounter()
+    counter._consume(b"x" * (kaia_dashboard.LEDGER_LINE_MAX_BYTES + 1))
+    counter._consume((_legacy_row("suffix") + _legacy_row("valid")).encode())
+    assert counter._tally(datetime(2027, 1, 1, tzinfo=UTC)) == (0, 1, 0)

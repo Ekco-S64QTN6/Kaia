@@ -6,6 +6,7 @@ import socket
 
 import pytest
 
+from config import POLICY_GATE_SOCKET_FALLBACK as DEFAULT_FALLBACK
 from security.policy_gate import PolicyGate
 
 
@@ -313,10 +314,8 @@ def test_root_policy_gate_refuses_tmp_fallback_when_runtime_directory_is_unavail
     assert gate.socket_path == config.POLICY_GATE_SOCKET
 
 def test_policy_gate_fallback_path_is_scoped_to_current_uid():
-    import config
-
     expected_parent = os.path.join("/tmp", f"kaia-policy-gate-{os.getuid()}")
-    assert os.path.dirname(config.POLICY_GATE_SOCKET_FALLBACK) == expected_parent
+    assert os.path.dirname(DEFAULT_FALLBACK) == expected_parent
 
 def test_ipc_payload_uses_one_absolute_deadline_across_partial_reads(monkeypatch):
     import security.policy_gate as policy_gate_module
@@ -372,3 +371,67 @@ def test_ipc_writer_replaces_oversized_response_with_bounded_error_frame():
     finally:
         left.close()
         right.close()
+
+
+@pytest.fixture
+def client_socket(monkeypatch, tmp_path):
+    """A local socket double that can lose a reply after the request was sent."""
+    from core import gate_client
+
+    path = tmp_path / "gate.sock"
+    path.touch()
+    monkeypatch.setattr(gate_client.config, "POLICY_GATE_SOCKET", str(path))
+    monkeypatch.setattr(gate_client.config, "POLICY_GATE_SOCKET_FALLBACK", str(path))
+    monkeypatch.setattr(gate_client, "_is_trusted_policy_gate_fallback_socket", lambda p: True)
+    sock = _FragmentedSocket([])
+    sock.sent = []
+    sock.closed = False
+    sock.connect = lambda path: None
+    sock.sendall = sock.sent.append
+    sock.close = lambda: setattr(sock, "closed", True)
+    monkeypatch.setattr(socket, "socket", lambda *a: sock)
+    return sock
+
+
+def test_cli_preserves_executor_errors_and_closes_socket(client_socket):
+    from core.utils import send_to_policy_gate
+
+    error = {"status": "error", "stdout": "partial", "stderr": "failed"}
+    wire = _frame(json.dumps({"approved": False, "executor_response": error}).encode())
+    client_socket.fragments = [wire[:2], wire[2:6], wire[6:]]
+    result = send_to_policy_gate({"action": "run_script", "script_name": "test", "capability_token": "dummy"})
+    assert result == error
+    assert client_socket.closed
+    request = json.loads(client_socket.sent[0][4:])
+    assert request["payload"] == {"script_name": "test"}
+    assert request["capability_token"] == "dummy"
+
+
+def test_client_does_not_replay_after_losing_a_reply(client_socket):
+    from core.gate_client import send_policy_gate_ipc
+
+    client_socket.fragments = [b"\0\0"]
+    ok, result = send_policy_gate_ipc("restart_service", {})
+    assert not ok and "outcome unknown" in result["message"]
+    assert len(client_socket.sent) == 1 and client_socket.closed
+
+
+def test_client_rejects_contradictory_approval(client_socket):
+    from core.gate_client import send_policy_gate_ipc
+
+    wire = _frame(json.dumps({"approved": True, "executor_response": {"status": "error"}}).encode())
+    client_socket.fragments = [wire]
+    ok, result = send_policy_gate_ipc("diagnostics", {})
+    assert not ok and "Inconsistent" in result["message"]
+
+
+def test_client_uses_one_deadline_for_the_entire_reply(client_socket, monkeypatch):
+    from core import gate_client
+
+    clock = iter([0.0, 0.5, 1.5, 2.6])
+    monkeypatch.setattr(gate_client.time, "monotonic", lambda: next(clock))
+    client_socket.fragments = [_frame(b"{}")[:4], b"{", b"}"]
+    ok, result = gate_client.send_policy_gate_ipc("diagnostics", {})
+    assert not ok and "timed out" in result["message"]
+    assert client_socket.fragments == [b"}"]
+    assert client_socket.closed

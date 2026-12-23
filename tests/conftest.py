@@ -4,22 +4,37 @@ The suite runs on the owner's machine, where the user is in group kaiacord and
 the production Policy Gate listens on /run/kaiacord/policy_gate.sock. A test
 that called the console's `status` command reached it, and every run wrote an
 audited request into the live ledger (found 2026-11-09). No test may talk to the
-production gate: its socket path is redirected to a path that does not exist.
-Tests that need a gate start their own (on the per-user fallback socket).
+production gate. Both socket paths are redirected to paths that do not exist.
+Tests that need a gate start their own on a private socket.
 """
 
 import os
+import tempfile
 
 os.environ.setdefault("KAIA_CAPABILITY_TOKEN_SECRET", "ci-test-secret")
 
 import pytest
 
 
+def pytest_configure(config):
+    # Config resolves the event database, ledger and monitor state at import.
+    # Isolate them before collection, including module-scoped gate fixtures.
+    state = tempfile.TemporaryDirectory(prefix="kaia-tests-")
+    config.add_cleanup(state.cleanup)
+    env = pytest.MonkeyPatch()
+    env.setenv("KAIA_STATE_DIR", state.name)
+    config.add_cleanup(env.undo)
+
+
 @pytest.fixture(autouse=True)
 def _never_reach_the_production_gate(tmp_path_factory, monkeypatch):
     import config
+    # An explicit state directory normally denotes a root-owned installation.
+    # These are development fixtures. System-mode tests opt in themselves.
+    monkeypatch.setattr(config, "STATE_DIR_IS_SYSTEM", False)
     unreachable = str(tmp_path_factory.getbasetemp() / "no-production-gate" / "policy_gate.sock")
     monkeypatch.setattr(config, "POLICY_GATE_SOCKET", unreachable)
+    monkeypatch.setattr(config, "POLICY_GATE_SOCKET_FALLBACK", unreachable + ".fallback")
     yield
 
 
