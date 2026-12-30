@@ -73,3 +73,43 @@ def test_gate_runs_the_monitor():
     from security import control_health
     assert "BackupMonitor()" in Path("security/policy_gate.py").read_text()
     assert "backup" in control_health.GATE_CONTROLS
+
+
+@pytest.mark.parametrize("replacement", ["directory", "fifo", "symlink", "oversized"])
+def test_unreadable_sample_never_counts_as_a_match(system, replacement, monkeypatch):
+    live, backup = system
+    copy = backup / "etc/fstab"
+    copy.unlink()
+    if replacement == "directory":
+        copy.mkdir()
+    elif replacement == "fifo":
+        os.mkfifo(copy)
+    elif replacement == "symlink":
+        copy.symlink_to(live / "etc/fstab")
+    else:
+        monkeypatch.setattr(bc, "MAX_SAMPLE_BYTES", 32)
+        copy.write_bytes(b"x" * 33)
+    state, detail = _check(system)
+    assert state == "degraded"
+    assert "0 of 1" in detail and "cannot verify" in detail and "/etc/fstab" in detail
+
+
+def test_mirror_subdirectory_cannot_redirect_sample_to_live_file(system):
+    live, backup = system
+    (backup / "etc").rename(backup / "saved")
+    (backup / "etc").symlink_to(live / "etc")
+    assert _check(system)[0] == "failed"
+
+
+def test_expired_backup_remains_failed_even_if_corrupt(system):
+    _, backup = system
+    (backup / "etc/fstab").unlink()
+    state, detail = _check(system, time.time() + 31 * 86400)
+    assert state == "failed" and "older than" in detail and "/etc/fstab" in detail
+
+
+def test_incomplete_and_future_dated_mirrors_never_look_healthy(system):
+    _, backup = system
+    assert _check(system, time.time() - 600)[0] == "failed"
+    (backup / "usr").rmdir()
+    assert _check(system)[0] == "failed"

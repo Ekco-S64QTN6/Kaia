@@ -119,8 +119,12 @@ Every 6 hours the gate checks the backup mirror at `/mnt/backup_linux` (set
 `KAIA_BACKUP_PATH` in the unit to change it): mounted, last written within 14 days (30 is
 a failure), and sample files that have not changed since the backup are byte-identical in
 it. The last-run time comes from the ctime of the mirror's `etc`, `usr` and `var`, which
-`rsync -a` cannot preserve. The result is the `backup` control. Running the backup
-(`~/backup_home.sh`) clears a stale warning at the next check.
+`rsync -a` cannot preserve. A missing or redirected marker directory or a future
+timestamp fails the check. A missing, unreadable, oversized or mismatched sample
+degrades it. A backup older than 30 days stays failed even if samples also differ.
+Only unchanged files count toward the comparison. A report of zero eligible files
+provides freshness information alone. Running the backup (`~/backup_home.sh`)
+clears a stale warning at the next check.
 
 ## Security advisories
 
