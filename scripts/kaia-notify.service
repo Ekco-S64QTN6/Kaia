@@ -1,0 +1,24 @@
+# Kaia: desktop notifications. A *user* unit (/etc/systemd/user), started with the
+# owner's desktop. Runs as the owner, reads what group kaiacord may read, and
+# talks only to the session bus.
+
+[Unit]
+Description=Kaia: show security alerts on the desktop
+Documentation=file://__DEPLOY_DIR__/scripts/kaia_notify.py
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionGroup=kaiacord
+
+[Service]
+ExecStart=/usr/bin/python3 -I __DEPLOY_DIR__/scripts/kaia_notify.py --state-dir __STATE_DIR__
+StateDirectory=kaia
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryMax=128M
+
+[Install]
+WantedBy=graphical-session.target

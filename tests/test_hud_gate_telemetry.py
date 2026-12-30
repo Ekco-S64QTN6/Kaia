@@ -67,3 +67,18 @@ def test_the_hud_never_loads_ebpf_itself():
     assert "EBPFTelemetryEngine" not in src and "ebpf_engine.start()" not in src
     assert "PublishedTelemetry(" in src
     assert "TelemetryPublisher(ebpf," in Path("security/policy_gate.py").read_text()
+
+
+def test_telemetry_drops_malformed_or_future_data_and_invalid_limits(tmp_path):
+    import json
+    path = tmp_path / tp.FILE_NAME
+    clock = Clock(1000)
+    view = tp.PublishedTelemetry(str(path), clock=clock)
+    tp.TelemetryPublisher(FakeEngine(), str(path)).publish_once(now=1000)
+    assert view.bpf
+    assert view.get_recent_execs(0) == [] and view.get_recent_execs(-1) == []
+    clock.t = 100
+    assert not view.bpf
+    for bad in ({"live": "false", "written_at": 100}, {"live": True, "written_at": 10 ** 500}):
+        path.write_text(json.dumps(bad))
+        assert not tp.PublishedTelemetry(str(path), clock=clock).bpf

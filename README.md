@@ -40,12 +40,13 @@ shell.
 | Area | |
 |:--|:--|
 | **Policy Gate** | Typed schemas, short-lived HMAC-signed capability tokens scoped to a target, with timezone-aware issue/expiry timestamps, a 3,600-second maximum lifetime and durable single-use replay protection, a permission lattice, Unix-socket IPC, an append-only audit ledger, exact registered executable-path allowlisting for NUL-free argv execution and symlink-resistant atomic workspace writes |
-| **Firewall** | Block and unblock through the gate; unblock removes only Kaia's exact nftables handles; boot replay folds the ledger so a removal stays removed |
+| **Firewall** | Block and unblock through the gate, in both directions; a drill that proves it on the installed host; unblock removes only Kaia's exact nftables handles; boot replay folds the ledger so a removal stays removed |
 | **Integrity** | A trusted, operator-recorded baseline loaded without following symlinks; regular single-link file checks and root-owned private permissions in system mode; tamper detection with alert latching and a lockdown circuit breaker |
-| **Telemetry** | eBPF (execve, openat2, connect/retransmit, gains of root at `commit_creds`, unlinkat attempts) and fanotify file monitoring with same-descriptor YARA scanning |
+| **Telemetry** | eBPF (program starts, openat2, TCP connect/retransmit over IPv4 and IPv6, gains of root at `commit_creds`, unlinkat attempts) and fanotify file monitoring with same-descriptor YARA scanning |
 | **Discovery and intel** | Passive ARP, mDNS, LLMNR, SSDP and NBNS/NBSTAT response records from the wire; InternetDB enrichment; pacman transaction monitoring |
 | **Supply chain and secrets** | pacman transactions recorded; setuid binaries, PAM, the loader and the executor's binaries attested against pacman's records every 6 h; unowned setuid files found; Kaia's own state, logs and tree scanned for the signing secret and common credentials |
-| **Decoys** | Non-destructive filesystem honeypots that only ever remove what they created |
+| **Decoys** | Non-destructive filesystem honeypots that only ever remove what they created, canary files, and a [network tripwire](docs/LAN_SENSOR.md) for a spare computer such as a Raspberry Pi |
+| **Notifications** | Critical events, failed controls and a daily all-quiet line on the owner's desktop, from an unprivileged program without network access |
 | **Control health** | Every control reports active / degraded / off / failed with heartbeats; the gate publishes it, the HUD shows it, and an unprivileged timer outside the gate flags a hung gate, a dead control or a failed boot unit |
 | **Operator HUD** | A loopback web HUD — telemetry waterfall, discovery radar, token widget, the Kaia codec avatar and a command console — behind a strict self-hosted CSP and Host/Origin checks; and a curses dashboard |
 
@@ -55,10 +56,10 @@ host verification: **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
 ## Quick start
 
-Arch Linux, PostgreSQL, Bubblewrap and [Ollama](https://ollama.com).
+Arch Linux, PostgreSQL, Bubblewrap, nftables and [Ollama](https://ollama.com).
 
 ```bash
-sudo pacman -S python python-pip postgresql bubblewrap
+sudo pacman -S python python-pip postgresql bubblewrap nftables
 sudo systemctl enable --now postgresql
 sudo -u postgres createuser --pwprompt kaiauser && sudo -u postgres createdb -O kaiauser kaiadb
 
@@ -75,8 +76,15 @@ export KAIA_CAPABILITY_TOKEN_SECRET="…"   # exactly 64 hex characters: openssl
 The installer rejects a missing key, a malformed one, and the historically leaked one. Then:
 
 ```bash
-./scripts/activate_kaia_env.sh     # start Ollama and Postgres, launch the CLI session
+./scripts/activate_kaia_env.sh     # check services and open the terminal dashboard
+.venv/bin/python main.py          # conversational CLI with Ollama running
 ```
+
+The CLI uses `gemma3:12b` and `nomic-embed-text:latest` by default. If PostgreSQL
+is unavailable, chat continues without saved history or memory. For a memory search,
+the model can propose filters over the current Linux user's facts, preferences or
+history. Kaia builds the read-only query locally. It supports counts and lists of
+up to 50 rows with 500 characters per text field. Model-generated SQL is rejected.
 
 Country annotations on blocked IPs need a free MaxMind key: `MAXMIND_LICENSE_KEY=… ./scripts/update_geoip.sh`.
 
@@ -91,6 +99,10 @@ Dashboards, two separate programs:
 In the terminal dashboard, type `help` and press Enter. Use Page Up and Page Down to
 review output. F2 clears the log view, F3 pauses or resumes it, F4 cycles filters and
 F5 redraws the screen. Press Q at an empty prompt to quit.
+
+Both dashboards accept `block <ip>` and `unblock <ip>`. Add the exact protocol and
+port to manage a narrower rule, for example `unblock 203.0.113.42 tcp/443`.
+Omitting the scope removes only the IP-wide rule. Use `list recent blocks` to check.
 
 **Deploying for real** — a root-owned copy under `/opt/kaia`, state under `/var/lib/kaia`, a trusted
 baseline, the systemd units — is in [Operations](docs/OPERATIONS.md), with the acceptance tests in
@@ -114,8 +126,9 @@ python -m pip install -r requirements-test.txt
 bash scripts/run_ci_tests.sh
 ```
 
-The same deterministic suite runs in GitHub Actions. It does not replace target-host checks of
-BCC/eBPF, fanotify, live nftables, systemd or privileged recovery.
+GitHub Actions uses the same test list. Where supported, the nftables lifecycle test
+uses disposable network namespaces. BCC/eBPF, fanotify, the installed firewall manager,
+systemd and privileged recovery still need target-host checks.
 
 ## Documentation
 
@@ -124,6 +137,7 @@ BCC/eBPF, fanotify, live nftables, systemd or privileged recovery.
 | [Architecture specification](docs/master_plan.md) | Invariants, component design, and the implementation status in §10.5 |
 | [Roadmap](docs/ROADMAP.md) | What is left, host verification first |
 | [Operations](docs/OPERATIONS.md) | Deployment, privileges, capability-token trust and rotation, the ledger, block persistence, lockdown recovery and the baseline |
+| [Network tripwire](docs/LAN_SENSOR.md) | A decoy on a spare computer: setup, what it reports, and why it is safe to leave exposed |
 | [Deployment checklist](docs/DEPLOYMENT_CHECKLIST.md) | Step-by-step acceptance tests for a deployed host |
 | [Security review process](docs/security_review_process.md) | What a security change needs before it merges |
 | [Documentation map](docs/README.md) | Which document is authoritative for what |
@@ -133,6 +147,7 @@ BCC/eBPF, fanotify, live nftables, systemd or privileged recovery.
 ```text
 core/        configuration, CLI orchestration, the web bridge and HUD (core/web/static/)
 security/    Policy Gate, host executor, tamper detection, eBPF, FIM, threat intel, supply chain
+sensor/      the network tripwire that runs on a spare computer
 scripts/     install, baseline, lockdown and recovery, maintenance
 tests/       security, IPC, dashboard and regression tests
 docs/        specification, roadmap, operations, checklists, design references

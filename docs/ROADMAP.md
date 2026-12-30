@@ -1,6 +1,6 @@
 # Roadmap
 
-What is still to build or verify. Updated 14 November 2026. What is implemented, and at what
+What is still to build or verify. Updated 29 December 2026. What is implemented, and at what
 evidence level, is in [master_plan.md](master_plan.md) §10.5; how to verify a deployed host is in
 [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md). Open work is tracked as GitHub issues; the
 numbers below link the detail.
@@ -20,53 +20,46 @@ installed host can prove what is running.
 4. Confirm fanotify marks on the deployed kernel and the FIM database migration and permissions.
    eBPF loading was confirmed on 2026-11-03 (journal: probes loaded, honeypot inode watches 4 of 4).
 
-5. **Deploy and verify the 2026-11-14 review fixes** (none is on the host yet). After
-   `sudo scripts/kaia-deploy-verify.sh`: `discovery` should be `active` again (it has been `failed`
-   since 2026-11-10); `add rule` should succeed from the HUD console (never confirmed under the
-   deployed unit); the HUD console should run commands from `./kaia-hud` and refuse them from
-   `curl` without the key. Replace the poisoned restore point: `/var/lib/kaia/pre-lockdown.nft`
-   currently holds the lockdown table itself (256 bytes); delete it, or copy the 1109-byte
-   `pre-lockdown-20261030-225528-364775073.nft` over it, as root.
-6. **Reboot.** The kernel was upgraded on 2026-11-11 (6.18.60 running, 6.18.62 installed), so
-   `ebpf` is `degraded`: a gate restart before the reboot loads no probes at all, and the deploy
-   in step 5 restarts the gate. Reboot first, then deploy.
-7. **First live auto-block.** Honeypot auto-blocking starts working with step 5. Exercise it
-   deliberately once (a decoy read from an SSH session from another machine), confirm the
-   `honeypot_auto_block` event and the rule in `inet kaia_block`, then lift it with `unblock`.
+5. Deploy the reviewed changes with a fresh trusted baseline. Run the installed
+   `kaia-deploy-verify.sh`, check discovery and confirm the HUD requires its session key.
+   Verify the pre-lockdown snapshot before relying on it. The November review found
+   that a repeated lockdown had overwritten the old snapshot.
+6. Check kernel and BCC compatibility after upgrades. Reboot into the installed kernel
+   if the running kernel lacks matching headers, then verify eBPF probe coverage.
+7. **Done 2026-12-29:** the December review deployed with a fresh baseline. The drill passed on the
+   host (block and removal, firewall and ledger), 21 controls active and 3 off, 5 of 5 decoy files
+   watched, notifications running, the network tripwire answering.
 
-## Found by the 2026-11-14 review, not yet built
+## Remaining work from the November review
 
 Ordered by how much each would have prevented or shortened a failure already seen on this host.
 
 | Item | Why | What it takes |
 |:--|:--|:--|
-| **Alerts that reach the owner** | Discovery was `failed` for four days and the health-check unit reported it about 1,000 times (every 5 minutes); nobody saw it because the only outputs are the journal and a HUD that has to be open. A critical event (canary read, unexpected root gain, tamper) has the same problem | Out-of-band delivery for critical/high events and for a health check that turns `failed`: a desktop notification through the owner's session bus first (no network, no secret), then an optional operator-configured webhook or mail relay sent from an unprivileged unit, never from the gate. Rate-limited, with a daily "all quiet" heartbeat so silence means something |
-| **Response drills** | The auto-block path had never worked since it was written, because nothing exercised it end to end; the same was true of the lockdown display and `kaia-restore-blocks` before it | `kaia drill`: a root-run, logged self-test that sends a synthetic honeypot hit for a TEST-NET address (192.0.2.0/24) through the real gate and executor, checks the rule, the ledger row and the event, then unblocks; and a `--dry-run` lockdown that validates the ruleset and the restore point without applying. Run it from `kaia-deploy-verify.sh` |
-| **Expiring and reviewable auto-blocks** | With auto-blocking live, every decoy read adds a permanent rule, replayed on every boot, until someone unblocks it by hand. A mis-attributed block (a CDN address, an agent's API) stays forever | A `timeout` on automatic blocks (nftables set with per-element timeouts, default 24 h, operator blocks stay permanent), the expiry recorded in the ledger so boot replay honours it, and an "automatic blocks" list in the HUD with one-click lift |
-| **Blocks cut outbound traffic too** | A block is `saddr X drop` on input only. A reverse shell or an exfiltration to the same address keeps sending; only replies are dropped | A matching `daddr X drop` in an output-hook chain of `inet kaia_block`, added and removed together with the input rule, with the same protected-address refusals |
-| **Baseline covers everything root runs** | Coverage now includes the operator command modules and the history reset and block restore scripts. Gaps include `install_decoys.py`, `install_canaries.py`, `kaia-deploy-verify.sh` and scripts run by timers | Derive the list from the unit files and installer, then test that every executable is covered. Record a fresh baseline on deploy |
-| **IPv6 and UDP in connection telemetry** | Only `tcp_v4_connect` is probed. An outbound IPv6 connection, or DNS/QUIC over UDP, is invisible to the connection baseline and to `net_shell_first_seen` | `tcp_v6_connect` with a 16-byte address field, and `udp_sendmsg` sampled per (process, port); extend the baseline key unchanged |
+| **Alerts beyond the desktop** | Desktop notifications exist (2026-12-29). Nobody sees them while away from the machine | An optional operator-configured webhook or mail relay, sent from an unprivileged unit and never from the gate |
+| **Lockdown drill** | `kaia_drill.py` proves blocking on the installed gate. The lockdown itself is only exercised by a real one | A dry run that validates the lockdown ruleset and the restore point without applying them |
+| **UDP in connection telemetry** | TCP is observed over IPv4 and IPv6. DNS and QUIC over UDP are invisible to the connection baseline | `udp_sendmsg` sampled per (program, port); extend the baseline key unchanged |
 | **`run_script` on the deployed host** | Allowlisted scripts are looked up in the gate's home directory, which under `ProtectHome=tmpfs` is an empty tmpfs: the action cannot find any script once deployed. The Bubblewrap profile also binds the workspace (`/opt/kaia`) read-write | Decide: remove the action from the deployed lattice, or provision a root-owned `/etc/kaia/scripts/` bound read-only, with the workspace bound read-only too |
-| **Integrity check tolerates a transient read error** | `_compute_sha256` returns `""` on any error (EMFILE, EIO), which differs from the baseline, which is a tamper alert and, for `security/*.py`, a lockdown | Distinguish "unreadable" from "different": retry once, then alert `tamper_unverifiable` without locking down unless it persists for N passes |
-| **Daily digest** | Events are only visible live. There is no record a person reads of "what happened yesterday" | An unprivileged daily timer writing a short report (events by level, new first-seen executables and ports, control health changes, advisories, backup age) to the state directory and the HUD |
-| **Lint and type gate** | CI has no static checks; the missing-field bug is the kind a typed request constructor catches | `ruff` and a type checker on `security/` and `scripts/` in CI; build gate requests through the Pydantic models on the sending side too, so a request that the gate would refuse fails where it is written |
+| **Daily digest** | A daily notification gives the counts (2026-12-29). There is no record a person reads of "what happened yesterday" | An unprivileged daily timer writing a short report (new first-seen executables and ports, control health changes, advisories, backup age) to the state directory and the HUD |
+| **Type checking** | CI runs targeted Ruff checks for common runtime errors | Add type checking to security modules and scripts. Construct client requests through the gate schemas to catch missing fields before submission |
 
 ## Security
 
 | Item | State | What is left |
 |:--|:--|:--|
 | **Control health** | Every control reports its state with heartbeats (including the event database and the audit ledger); an unprivileged timer outside the gate checks freshness and `kaia-restore-blocks` | Host verification (#101); database and threat-intel freshness |
-| **Kernel telemetry** | execve, connect/retransmit, `commit_creds` root gains, openat2, unlinkat attempts, honeypot inodes; ring buffers with drop counters; kprobes attached individually (a partial load is `degraded`); a local compile check | After a kernel upgrade, control health says the probes need a reboot (#104; CO-RE not taken: decision in the changelog); not seen: in-place cred overwrites and capability-only gains; correlation of syscall attempts with outcomes |
+| **Kernel telemetry** | program starts (`sched_process_exec`), TCP connect over IPv4 and IPv6, retransmit, `commit_creds` root gains, openat2, unlinkat attempts, honeypot inodes; ring buffers with drop counters; kprobes attached individually (a partial load is `degraded`); a local compile check | After a kernel upgrade, control health says the probes need a reboot (#104; CO-RE not taken: decision in the changelog); not seen: in-place cred overwrites and capability-only gains; correlation of syscall attempts with outcomes |
+| **Automatic blocking on a decoy read** | Decided 2026-12-29: stays off | The installed unit cannot see which address a reader is connected to, and events and control health say so. Making it work would also cut off the model API of an AI agent the owner runs. Decoy reads alert |
 | **Execution-blocking FIM** | Decided 2026-11-09: not built on this host | Builds legitimately execute from /tmp and cache directories, so a blocking policy (BPF LSM `bprm_check_security`) risks making the machine unusable on any bug; `exec_unusual_location` alerts cover detection. Revisit for a server profile with a fixed workload |
 | **End-to-end FIM / YARA response** | Rule generation, isolated validation and same-FD scanning exist; validation files moved out of the gate's private `/tmp` (2026-11-14) | `add rule` confirmed on the deployed host; the full event → verdict → response path, exercised on a controlled host |
 | **Network discovery** | NB and NBSTAT answer records, first-level encoded names, scoped names, bounded DNS compression parsing, and rejection of fragmented/reserved-flag IPv4 frames before UDP parsing | Alternate NBNS name encodings and target-network validation |
 | **Supply chain** | Completed pacman transactions are recorded; critical installed files (setuid/setgid, PAM, loader, libc, executor binaries) are attested against pacman's `mtree` every 6 h, and unowned setuid files under `/usr` are found | Attestation against signed packages in the cache (the local database is unsigned); wider scope on demand; AUR build tracking, repository and metadata changes, dependency-graph drift |
-| **Network decoys** | Filesystem decoys are non-destructive and self-cleaning; the SSH decoy is at `/var/backups` (#124); automatic blocking of a decoy reader's peer works since 2026-11-14 (it never had) | Decoy listeners and their namespace (the installer does not provision them); first live auto-block (step 7 above) |
-| **Audit ledger growth** | Dashboards read the ruleset the gate publishes (no requests, so no audit rows); every request is still audited | Old dashboard-polling rows stay in the ledger until the operator rotates it (`kaia-rotate-ledger.sh`) |
+| **Network decoys** | Filesystem decoys are non-destructive and self-cleaning; the SSH decoy is at `/var/backups` (#124); the gate request and nftables executor each have regression coverage | Decoy listeners and their namespace (the installer does not provision them). A [tripwire on a spare computer](LAN_SENSOR.md) does the same job from outside |
+| **Audit ledger growth** | Operator rotation carries active rules into the new ledger. Dashboards read the published ruleset | Monitor disk usage and the time required to verify growing event history |
 | **Capability-token replay protection** | HMAC signature, scope, bounded UTC validity and durable single-use consumption; the database fails closed | Include the persistent registry in deployed-host backup, permissions and capacity verification |
 | **Policy Gate IPC framing** | Length-prefixed JSON, size caps, a single read deadline and protocol-error closure, with synthetic regressions | Keep fragmented-read and truncated-frame regressions with protocol changes |
 | **Host Executor executable boundary** | Only exact registered `SYSTEM_BINARIES` paths may launch; malformed argv is rejected before `Popen` | Add or change registered host executables only with security review and negative launch tests. Landlock (active on the host) could further confine sandboxed scripts underneath Bubblewrap |
-| **Trusted integrity baseline** | No-follow loading, regular single-link files, root ownership and private permissions in system mode | Keep loader checks aligned with the baseline writer and deployed state-directory policy |
+| **Trusted integrity baseline** | The watchlist includes the installer helpers and timer scripts. Temporary read failures degrade health before escalation. The ledger and SQLite history checks extend their protected prefixes at runtime | Keep loader checks aligned with the baseline writer and deployed state-directory policy |
 
 ## Operator HUD
 
@@ -98,8 +91,6 @@ face rig) and the command console, behind a strict self-hosted CSP and loopback 
 - **Credential history.** The old `KAIA_CAPABILITY_TOKEN_SECRET` value remains in public Git
   history. It was rotated on 2026-09-08 and the installer rejects it; rotation is the mitigation.
 - **Backup drive.** An old note mentioned pending sectors on `sdb`; re-check the device directly.
-- **Lockdown snapshot history.** `pre-lockdown-<time>.nft` copies in the state directory are never
-  pruned (nine from 2026-10-30, eight of them the lockdown itself). Keep the newest few.
 - **Unreviewed in depth on 2026-11-14:** `kaia_dashboard.py` (2,600 lines) was read for structure
   only. The monitors, the installer, `kaia_cli.py`, `database_utils.py` and the HUD JavaScript were
   read in a second pass the same day (HTML escaping in the HUD is consistent).

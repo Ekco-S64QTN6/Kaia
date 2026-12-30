@@ -14,14 +14,14 @@ Pure parsing helpers live here too. Importable without ``core.config``.
 
 from __future__ import annotations
 
-import json
+import ipaddress
 import logging
-import os
 import re
-import stat
 import threading
 import time
 from typing import Optional, Tuple
+
+from security import control_health
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +30,32 @@ FIREWALL_STATE_INTERVAL = 10.0
 MAX_AGE = 3 * FIREWALL_STATE_INTERVAL
 MAX_RULESET_BYTES = 2 * 1024 * 1024
 MAX_FILE_BYTES = MAX_RULESET_BYTES + 64 * 1024
+MAX_LEDGER_LINE_BYTES = 16 * 1024  # Shared by the gate writer and boot replay.
 
 LOCKDOWN_TABLE_RE = re.compile(r"^\s*table\s+inet\s+kaia_lockdown\s*\{")
 KAIA_BLOCK_TABLE_RE = re.compile(r"^\s*table\s+inet\s+kaia_block\s*\{")
+
+
+def parse_rule_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Kaia rules match one host address. They have no interface/zone selector."""
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("Invalid IP address: expected an IPv4 or IPv6 literal without a zone")
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise ValueError("Invalid IP address: expected an IPv4 or IPv6 literal") from exc
+
+
+def validate_rule_scope(protocol: str, port: int | None) -> None:
+    """Keep exact removal and creation in agreement, including direct executor calls."""
+    if protocol not in ("all", "tcp", "udp"):
+        raise ValueError("Invalid protocol")
+    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+        raise ValueError("Invalid port")
+    if protocol == "all" and port is not None:
+        raise ValueError("A port may only be specified with tcp or udp")
+    if protocol != "all" and port is None:
+        raise ValueError("A port is required when protocol is tcp or udp")
 
 
 def lockdown_state_from_ruleset(success: bool, ruleset: str) -> str:
@@ -51,14 +74,19 @@ def lockdown_state_from_ruleset(success: bool, ruleset: str) -> str:
 
 
 def kaia_block_rule_count(ruleset: str) -> int:
-    """Drop rules inside `table inet kaia_block`."""
+    """Blocks in `table inet kaia_block`.
+
+    An address blocked both ways has an inbound and an outbound rule; the
+    outbound one (``daddr``) is the same block and is not counted again.
+    """
     count, depth, inside = 0, 0, False
     for line in (ruleset or "").splitlines():
         if not inside and KAIA_BLOCK_TABLE_RE.match(line):
             inside, depth = True, 0
         if inside:
             depth += line.count("{") - line.count("}")
-            if re.search(r"\b(drop|reject)\b", line) and "policy" not in line:
+            if (re.search(r"\b(drop|reject)\b", line) and "policy" not in line
+                    and not re.search(r"\bdaddr\b", line)):
                 count += 1
             if depth <= 0 and "}" in line:
                 inside = False
@@ -96,61 +124,19 @@ def drop_rule_counts(ruleset: str) -> dict:
 
 def write_state(path: str, success: bool, ruleset: str, now: Optional[float] = None) -> None:
     """Atomic same-directory replace; never follows a symlink at either path."""
-    data = (ruleset or "").encode("utf-8", "replace")[:MAX_RULESET_BYTES].decode("utf-8", "ignore")
-    body = json.dumps({"written_at": time.time() if now is None else now,
-                       "success": bool(success), "ruleset": data},
-                      separators=(",", ":")).encode("utf-8")
-    directory = os.path.dirname(path) or "."
-    tmp = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.tmp")
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
-    try:
-        os.fchmod(fd, 0o640)
-        view = memoryview(body)
-        while view:
-            view = view[os.write(fd, view):]
-    finally:
-        os.close(fd)
-    try:
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    if len(ruleset.encode("utf-8")) > MAX_RULESET_BYTES:
+        raise ValueError("ruleset exceeds snapshot limit")
+    control_health.write_snapshot(path, {
+        "written_at": time.time() if now is None else now,
+        "success": bool(success), "ruleset": ruleset,
+    }, max_bytes=MAX_FILE_BYTES)
 
 
 def read_state(path: str, now: Optional[float] = None, max_age: float = MAX_AGE) -> Optional[Tuple[bool, str]]:
     """(success, ruleset) if the gate published it within ``max_age``, else None."""
     now = time.time() if now is None else now
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
-            return None
-        raw = b""
-        while len(raw) <= MAX_FILE_BYTES:
-            chunk = os.read(fd, 256 * 1024)
-            if not chunk:
-                break
-            raw += chunk
-    finally:
-        os.close(fd)
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return None
-    if not isinstance(doc, dict):
-        return None
-    written = doc.get("written_at")
-    if isinstance(written, bool) or not isinstance(written, (int, float)) or not -5 <= now - written <= max_age:
+    doc = control_health.read_live_document(path, now, max_age, MAX_FILE_BYTES)
+    if doc is None:
         return None
     ruleset = doc.get("ruleset")
     if not isinstance(ruleset, str) or not isinstance(doc.get("success"), bool):
@@ -169,13 +155,17 @@ class FirewallStateMonitor:
         self._failing = False
 
     def run_once(self) -> None:
-        from security import control_health
         try:
             success, stdout, stderr = self._read()
         except Exception as e:
             success, stdout, stderr = False, "", str(e)
         try:
-            write_state(self.path, success, stdout if success else "")
+            try:
+                write_state(self.path, success, stdout if success else "")
+            except ValueError as exc:
+                # Publishing a prefix could hide a lockdown table at the end.
+                success, stderr = False, str(exc)
+                write_state(self.path, False, "")
         except Exception as e:
             if not self._failing:
                 logger.error("Could not publish firewall state to %s: %s", self.path, e)

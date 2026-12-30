@@ -16,6 +16,7 @@ Zero-Trust Invariants:
 """
 
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -143,8 +144,7 @@ class ProcessSyscallSampler:
                         "timestamp": now,
                     })
             # Prune departed pids
-            if len(self._known_pids) > 1000:
-                self._known_pids = current_pids
+            self._known_pids = current_pids
         except Exception:
             pass
 
@@ -161,7 +161,6 @@ class HostIntrospector:
     """Cheap, cached host views for the dashboard: top processes and listening sockets."""
     PROC_TTL_SEC = 2.0
     SOCK_TTL_SEC = 5.0
-    LOOPBACK = ("127.", "::1", "localhost")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -226,13 +225,18 @@ class HostIntrospector:
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
                         name = None
                 ip = c.laddr.ip
+                try:
+                    address = ipaddress.ip_address(ip)
+                    loopback = (getattr(address, "ipv4_mapped", None) or address).is_loopback
+                except ValueError:
+                    loopback = ip == "localhost"
                 rows.append({
                     "proto": "tcp" if is_tcp else "udp",
                     "ip": ip,
                     "port": c.laddr.port,
                     "pid": c.pid,
                     "process": name,
-                    "exposed": not ip.startswith(self.LOOPBACK),
+                    "exposed": not loopback,
                 })
             rows.sort(key=lambda r: (not r["exposed"], r["port"]))
             self._listen, self._listen_at = rows, time.time()
@@ -265,8 +269,10 @@ class SentinelStateTracker:
         now = time.time() if now is None else now
         sec = snap.system_security
         rejected = int(sec.get("tokens_rejected", 0) or 0)
-        alerts = int(snap.containment.get("sentinel_alerts", 0) or 0)
+        alerts = snap.containment.get("sentinel_alerts", 0)
         with self._lock:
+            if alerts is None:      # unreadable just now: neither a fall nor, later, a rise
+                alerts = self._last_alerts
             if self._last_rejected is not None and rejected > self._last_rejected:
                 self._rejections.append((now, rejected - self._last_rejected))
                 self._last_alert_at = now
@@ -475,7 +481,9 @@ def serialize_snapshot(
         except Exception:
             pass
 
-    if proc_sampler:
+    if proc_sampler and not ebpf_live:
+        # A stand-in for the exec probe. Beside live probes it only repeated each
+        # new process, and the copies pushed older events out of the list.
         try:
             sampled = proc_sampler.sample()
             waterfall_events.extend(dict(ev, source="sampler") for ev in sampled)
@@ -492,8 +500,6 @@ def serialize_snapshot(
 
     lockdown_active = snap.system_security.get("lockdown_active", False)
     gate_running = snap.system_security.get("gate_running", False)
-    sentinel_alerts = snap.containment.get("sentinel_alerts", 0)
-    tokens_rejected = snap.system_security.get("tokens_rejected", 0)
     lps = snap.lps
 
     recent = state_tracker.observe(snap) if state_tracker else {

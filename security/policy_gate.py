@@ -15,7 +15,8 @@ from pydantic import ValidationError
 import config
 from security.schemas import DiagnosticsRequest, MitigationRequest, UnblockRequest, ServiceControlRequest, StateModificationRequest, ScriptExecutionRequest, AuditRecord
 from security.host_executor import HostExecutor
-from security.db import consume_capability_token, log_security_event, new_event_id
+from security.db import consume_capability_token, log_security_event, new_event_id, open_audit_ledger
+from security.firewall_state import MAX_LEDGER_LINE_BYTES
 from security.telemetry_daemon import start_script_sentinel, stop_script_sentinel
 from security import control_health
 
@@ -179,19 +180,31 @@ def sanitize_args(args: list) -> tuple:
 
 
 def trigger_lockdown(reason: str) -> bool:
-    logger.critical(f"EMERGENCY LOCKDOWN TRIGGERED! Reason: {reason}")
+    logger.critical("Emergency lockdown requested: %s", reason)
+    try:
+        _activate_lockdown()
+    except RuntimeError:
+        _log_lockdown(reason, "emergency_lockdown_failed", "failed")
+        raise
+    _log_lockdown(reason, "emergency_lockdown_triggered", "blocked")
+    return True
+
+
+def _log_lockdown(reason: str, event_type: str, disposition: str) -> None:
     try:
         log_security_event(
-            event_type="emergency_lockdown_triggered",
+            event_type=event_type,
             source="policy_gate",
             actor=reason,
             payload_hash="",
-            disposition="blocked",
+            disposition=disposition,
             session_id="system_protection"
         )
     except Exception as e:
-        logger.error(f"Failed to log emergency_lockdown_triggered: {e}")
+        logger.error("Failed to log %s: %s", event_type, e)
 
+
+def _activate_lockdown() -> None:
     # Prefer the managed unit, but do not report success if both paths fail.
     try:
         res = subprocess.run(
@@ -204,7 +217,7 @@ def trigger_lockdown(reason: str) -> bool:
         res = None
 
     if res is not None and res.returncode == 0:
-        return True
+        return
 
     logger.warning(
         "Systemd lockdown service failed or is unavailable. "
@@ -226,7 +239,6 @@ def trigger_lockdown(reason: str) -> bool:
         raise RuntimeError(
             f"Emergency lockdown failed: fallback exited with status {fallback.returncode}"
         )
-    return True
 
 
 class PolicyGate:
@@ -237,6 +249,7 @@ class PolicyGate:
         self.is_running = False
         self._thread = None
         self._audit_lock = threading.Lock()
+        self._firewall_lock = threading.Lock()
         # Per-request count of audit writes that failed (client threads run concurrently).
         self._audit_state = threading.local()
         self._audit_ok = None
@@ -251,7 +264,6 @@ class PolicyGate:
         Returns (reserved, limit_exceeded, message).
         """
         import sqlite3
-        import uuid
 
         conn = None
         try:
@@ -454,9 +466,12 @@ class PolicyGate:
             except socket.timeout:
                 continue
             except Exception as e:
-                if self.is_running:
-                    logger.error(f"Error accepting socket connection: {e}")
-                break
+                if not self.is_running or self.server_socket.fileno() < 0:
+                    break
+                # Out of descriptors, threads or memory for a moment: leaving the
+                # loop here ended the whole gate, monitors and all.
+                logger.error(f"Error accepting socket connection: {e}")
+                time.sleep(0.2)
 
     MAX_IPC_FRAME_BYTES = 1024 * 1024
     MAX_IPC_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -602,22 +617,23 @@ class PolicyGate:
     @staticmethod
     def audit_ledger_available() -> tuple:
         """(True, None) if the ledger can be opened for append without following a symlink."""
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
         try:
-            fd = os.open(config.AUDIT_LOG_PATH, flags, 0o640)
+            with open_audit_ledger(config.AUDIT_LOG_PATH):
+                return True, None
         except OSError as e:
             return False, str(e)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return False, "audit ledger is not a regular file"
-        finally:
-            os.close(fd)
-        return True, None
 
     def evaluate_and_execute(self, payload: dict) -> dict:
         """Dispatch one request; an executed change that could not be audited is an error."""
         self._audit_state.failures = 0
-        result = self._evaluate_and_execute(payload)
+        # Boot replay depends on ledger order matching the live changes. Take
+        # the lock before checking token expiry, so queued requests cannot act
+        # on a token that expired while another worker was changing the rules.
+        if payload.get("action") in ("block_ip", "unblock_ip"):
+            with self._firewall_lock:
+                result = self._evaluate_and_execute(payload)
+        else:
+            result = self._evaluate_and_execute(payload)
         if (
             payload.get("action") in self.MUTATING_ACTIONS
             and self._audit_state.failures
@@ -666,7 +682,11 @@ class PolicyGate:
                     "status": "denied",
                     "message": f"Invalid lockdown capability token: {err_tok}",
                 }
-            trigger_lockdown("operator_command")
+            try:
+                trigger_lockdown("operator_command")
+            except RuntimeError as exc:
+                self._log_audit(payload, "denied", reason=str(exc))
+                return {"status": "error", "message": str(exc)}
             self._log_audit(payload, "approved", reason="Valid lockdown capability token.")
             return {"status": "success", "message": "Emergency lockdown activated."}
 
@@ -685,7 +705,7 @@ class PolicyGate:
             available, why = self.audit_ledger_available()
             if not available:
                 logger.critical("Refusing %s: the audit ledger cannot be written (%s)", action, why)
-                control_health.report("audit_ledger", "failed", f"cannot append: {why}")
+                self._report_audit_health(False, why)
                 log_security_event("audit_ledger_unavailable", "policy_gate", "kaiacord",
                                    hashlib.sha256(str(payload).encode()).hexdigest(), "blocked", session_id)
                 return {"status": "denied",
@@ -717,12 +737,12 @@ class PolicyGate:
                         return {"status": "denied", "message": f"Invalid capability token: {err_tok}"}
 
                 success, stdout, stderr = HostExecutor.execute_diagnostics(req.query_type, req.args)
-                result_status = "approved" if success else "failed"
                 self._log_audit(req, "approved" if success else "denied", executor="HostExecutor.execute_diagnostics")
                 return {"status": "success" if success else "error", "stdout": stdout, "stderr": stderr}
 
             elif action == "add_rule":
                 if not cap_token:
+                    self._log_audit(payload, "denied", reason="Missing capability token.")
                     return {"status": "denied", "message": "Missing capability token."}
                 try:
                     from security.rule_engine import RuleEngine
@@ -750,6 +770,8 @@ class PolicyGate:
                     else:
                         self._log_audit(payload, "denied", reason=f"Validation failed: {err}")
                         return {"status": "error", "message": f"Validation failed: {err}"}
+                except ValidationError:
+                    raise
                 except Exception as e:
                     self._log_audit(payload, "denied", reason=f"Rule parsing exception: {e}")
                     return {"status": "error", "message": f"Rule compilation failed: {e}"}
@@ -831,13 +853,15 @@ class PolicyGate:
                 # A missing/malformed status is not evidence that the service is
                 # degraded. Fail closed rather than turning a telemetry failure
                 # into permission to restart a potentially healthy service.
-                if (
-                    not isinstance(status, dict)
-                    or not isinstance(status.get("active_state"), str)
-                    or not status.get("active_state")
-                    or not isinstance(status.get("sub_state"), str)
-                    or not status.get("sub_state")
-                ):
+                # The probe returns literal "unknown" strings when both
+                # transports fail. Only a loaded, stopped or failed service
+                # provides affirmative evidence that a restart is appropriate.
+                if not isinstance(status, dict):
+                    status = {}
+                states = (status.get("active_state"), status.get("sub_state"))
+                healthy = states == ("active", "running")
+                if not healthy and (status.get("load_state") != "loaded" or
+                                    states not in (("inactive", "dead"), ("failed", "failed"))):
                     message = (
                         f"Cannot determine health of {req.service_name}; "
                         "service restart denied."
@@ -853,14 +877,9 @@ class PolicyGate:
                     )
                     return {"status": "denied", "message": message}
 
-                is_degraded = (
-                    status["active_state"] != "active"
-                    or status["sub_state"] != "running"
-                )
-
                 # Session IDs are caller-controlled correlation metadata, not a
                 # security boundary. A "test" label must never bypass this guard.
-                if not is_degraded:
+                if healthy:
                     self._log_audit(req, "denied", reason=f"Service '{req.service_name}' is healthy and running. Restart denied.")
                     log_security_event("restart_healthy_service_blocked", "policy_gate", "kaiacord", hashlib.sha256(str(payload).encode()).hexdigest(), "blocked", session_id)
                     return {"status": "denied", "message": f"Service '{req.service_name}' is healthy. Restart denied."}
@@ -925,13 +944,23 @@ class PolicyGate:
                 return {"status": "success" if success else "error", "stdout": stdout, "stderr": stderr}
 
             else:
+                self._log_audit(payload, "denied", reason="Unsupported action.")
                 log_security_event("unknown_action_denied", "policy_gate", "kaiacord", hashlib.sha256(str(payload).encode()).hexdigest(), "blocked", session_id)
                 return {"status": "denied", "message": f"Action category '{action}' is blocked or unsupported."}
 
         except ValidationError as e:
-            logger.error(f"Request schema validation failed: {e}")
+            # Pydantic includes the original input (including credentials)
+            # in its default errors, even for a missing unrelated field.
+            errors = e.errors(include_input=False, include_url=False, include_context=False)
+            reason = "Schema validation failure: " + "; ".join(
+                f"{'.'.join(map(str, error['loc'])) or 'request'}: {error['msg']}"
+                for error in errors[:8]
+            )
+            logger.error("%s", reason)
+            self._log_audit({"action": action, "session_id": session_id if isinstance(session_id, str)
+                             else "invalid_session"}, "denied", reason=reason)
             log_security_event("schema_validation_failure", "policy_gate", "kaiacord", hashlib.sha256(str(payload).encode()).hexdigest(), "blocked", session_id)
-            return {"status": "denied", "message": f"Schema validation failure: {e.errors()}"}
+            return {"status": "denied", "message": reason}
         except Exception as e:
             logger.error(f"Unexpected error in policy evaluator: {e}", exc_info=True)
             return {"status": "error", "message": f"Policy evaluator error: {e}"}
@@ -968,7 +997,7 @@ class PolicyGate:
                             token_metadata = json.dumps(
                                 token_metadata_dict, sort_keys=True, separators=(",", ":")
                             )
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, RecursionError):
                         logger.warning("Could not parse capability token metadata for audit record")
 
                 # The structured request is logged too, so redact its token copy as well.
@@ -988,16 +1017,28 @@ class PolicyGate:
                 # Append-only JSONL. No-follow: a symlink planted at the ledger
                 # path must not redirect the gate's root-owned writes.
                 line = (record.model_dump_json() + "\n").encode("utf-8")
-                fd = os.open(config.AUDIT_LOG_PATH,
-                             os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
-                try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        raise OSError("audit ledger is not a regular file")
+                if (len(line) > MAX_LEDGER_LINE_BYTES and result == "approved"
+                        and isinstance(request, (MitigationRequest, UnblockRequest))):
+                    # Boot replay deliberately skips large lines. Keep the exact
+                    # scope and a digest of the original redacted audit data.
+                    record.request = request.model_dump(include={"action", "target_ip", "protocol", "port"})
+                    record.request["redacted_record_sha256"] = hashlib.sha256(line).hexdigest()
+                    record.session_id = "sha256:" + hashlib.sha256(sess_id.encode()).hexdigest()
+                    if token_metadata and len(token_metadata) > 4096:
+                        record.capability_token_metadata = json.dumps({
+                            "fingerprint": hashlib.sha256(cap_token.encode()).hexdigest(),
+                        })
+                    line = (record.model_dump_json() + "\n").encode("utf-8")
+                with open_audit_ledger(config.AUDIT_LOG_PATH) as (fd, size):
+                    if size and os.pread(fd, 1, size - 1) != b"\n":
+                        logger.warning("Preserving an unterminated audit row before appending a new record")
+                        line = b"\n" + line
                     view = memoryview(line)
                     while view:
-                        view = view[os.write(fd, view):]
-                finally:
-                    os.close(fd)
+                        written = os.write(fd, view)
+                        if written <= 0:
+                            raise OSError("audit ledger write made no progress")
+                        view = view[written:]
                 self._report_audit_health(True, "")
                 return True
             except Exception as e:
@@ -1022,6 +1063,19 @@ class PolicyGate:
 
 if __name__ == "__main__":
     import sys
+    # First, so that what the database and the monitors say while they start is
+    # in the journal and the log file as well.
+    from logging.handlers import RotatingFileHandler
+    os.makedirs(os.path.dirname(config.LOG_FILE_PATH), exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            RotatingFileHandler(config.LOG_FILE_PATH, maxBytes=5*1024*1024, backupCount=3),
+            logging.StreamHandler(sys.stdout)
+        ]
+    )
+
     import security.db
     from security.tamper_detection import TamperDetector
     from security.rule_engine import RuleEngine
@@ -1039,6 +1093,7 @@ if __name__ == "__main__":
 
     # Initialize security DB
     security.db.initialize_db()
+    security.db.hold_open()
 
     # Package monitoring is observational; an absent/unreadable pacman.log is
     # reported by the collector and must not prevent the Policy Gate starting.
@@ -1062,39 +1117,12 @@ if __name__ == "__main__":
     )
     secret_exposure.start()
     
-    # Configure logging with rotation and stdout
-    from logging.handlers import RotatingFileHandler
-    import config
-    os.makedirs(os.path.dirname(config.LOG_FILE_PATH), exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=[
-            RotatingFileHandler(config.LOG_FILE_PATH, maxBytes=5*1024*1024, backupCount=3),
-            logging.StreamHandler(sys.stdout)
-        ]
-    )
-    
     detector = TamperDetector()
     detector.start()
     
     # Initialize YARA Rule Engine
     rule_engine = RuleEngine.get_instance()
     
-    from security.rule_engine import HAS_YARA
-    try:
-        rule_files = sum(1 for n in os.listdir(rule_engine.rules_dir) if n.endswith(".yar"))
-    except OSError:
-        rule_files = 0
-    if not HAS_YARA:
-        control_health.report("yara", "failed", "yara-python not installed: no rule scanning")
-    elif rule_engine.scanner is not None:
-        control_health.report("yara", "active", f"{rule_files} rule files compiled")
-    elif rule_files:
-        control_health.report("yara", "failed", f"{rule_files} rule files did not compile; see the journal")
-    else:
-        control_health.report("yara", "off", "no rules added yet")
-
     # Initialize and start FIMDaemon
     fim = FIMDaemon(yara_scanner=rule_engine.scanner)
     fim_started = fim.start()
@@ -1120,8 +1148,6 @@ if __name__ == "__main__":
     else:
         # Register reload callback to dynamically update FIM rules on rule addition
         rule_engine.register_reload_callback(fim.reload_rules)
-        control_health.report("fim", "active", "fanotify notification mode (observes, does not block)",
-                              heartbeat_interval=5.0)
 
     # Initialize and start eBPF telemetry engine
     ebpf = EBPFTelemetryEngine.get_instance()
@@ -1147,6 +1173,10 @@ if __name__ == "__main__":
     honeypots = HoneypotCoordinator.get_instance()
     honeypots.start(ebpf_engine=ebpf)
     
+    # Tripwires on the local network (KAIA_LAN_SENSORS); the gate asks, they never call.
+    from security import lan_sensors
+    lan_sensor_monitor = lan_sensors.start_from_environment(config.CAPABILITY_TOKEN_SECRET, ebpf)
+
     # Publish every control's state for the HUD and kaia-health-check.timer.
     # The gate reads the firewall itself and publishes it, so the dashboards do
     # not send an audited request every few seconds to learn it (#105).
@@ -1200,6 +1230,7 @@ if __name__ == "__main__":
         ebpf.stop()
         discovery.stop()
         honeypots.stop()
+        lan_sensor_monitor.stop()
         pacman_monitor.stop()
         package_attestation.stop()
         secret_exposure.stop()
@@ -1210,3 +1241,4 @@ if __name__ == "__main__":
             if _b is not None:
                 _b.persist(force=True)
         health_publisher.stop()
+        security.db.release()

@@ -4,13 +4,11 @@
 #
 # INV-003 makes the ledger append-only and gives the agent zero write,
 # update or delete capability over it, so rotation is deliberately an
-# OPERATOR action and is not performed by the daemon. Tamper detection
-# also prefix-hashes the ledger, so rotation must be followed by a baseline
-# update while the Policy Gate remains stopped.
+# OPERATOR action and is not performed by the daemon. Restarting the gate
+# establishes a new runtime prefix. The trusted code baseline is unchanged.
 #
 #     sudo systemctl stop kaia-policy-gate
-#     sudo ./scripts/kaia-rotate-ledger.sh
-#     sudo ./scripts/kaia-baseline.sh
+#     sudo /opt/kaia/scripts/kaia-rotate-ledger.sh
 #     sudo systemctl start kaia-policy-gate
 #
 # Exit: 0 rotated, 1 error
@@ -108,8 +106,9 @@ echo -e "${CYAN}═════════════════════�
 echo -e "${CYAN}  Kaia audit ledger rotation${NC}"
 echo -e "${CYAN}═══════════════════════════════════════${NC}\n"
 
-if systemctl is-active --quiet kaia-policy-gate 2>/dev/null; then
-    echo -e "${RED}The Policy Gate is running.${NC}"
+gate_state="$(systemctl show --value --property=ActiveState kaia-policy-gate.service)"
+if [[ "$gate_state" != inactive && "$gate_state" != failed ]]; then
+    echo -e "${RED}The Policy Gate is not stopped ($gate_state).${NC}"
     echo "Stop it first, or rotation will race the writer and trip tamper detection:"
     echo "    sudo systemctl stop kaia-policy-gate"
     exit 1
@@ -136,7 +135,7 @@ if [ "$ledger_owner" != "0" ] || (( (8#$ledger_mode & 0022) != 0 )) || [ "$ledge
 fi
 
 size="$(stat -c%s -- "$LEDGER")"
-lines="$(grep -c . "$LEDGER" 2>/dev/null || echo 0)"
+lines="$(wc -l < "$LEDGER")"
 echo "  current: $LEDGER"
 echo "           $(numfmt --to=iec "$size" 2>/dev/null || echo "$size bytes"), $lines entries"
 
@@ -150,6 +149,12 @@ fi
 # Prepare a replacement first, then rename both files on the same filesystem.
 # If installing the replacement fails, restore the original archive where possible.
 new_ledger_tmp="$(mktemp "${STATE_DIR}/.audit_ledger.json.XXXXXX")"
+script_dir="$(dirname -- "$(readlink -f -- "$0")")"
+if ! /usr/bin/python3 -I -s "$script_dir/kaia_restore_blocks.py" --rotation-seed "$LEDGER" > "$new_ledger_tmp"; then
+    echo "ERROR: cannot preserve active blocks. Original ledger unchanged." >&2
+    exit 1
+fi
+carried="$(wc -l < "$new_ledger_tmp")"
 chown --reference="$LEDGER" -- "$new_ledger_tmp"
 chmod 640 -- "$new_ledger_tmp"
 if ! mv -- "$LEDGER" "$archive"; then
@@ -175,7 +180,7 @@ fi
 chmod 600 -- "$archive"
 
 echo -e "  ${GREEN}archived: $archive${NC}"
-echo -e "  ${GREEN}new empty ledger created${NC}"
+echo -e "  ${GREEN}new ledger created with $carried active block(s)${NC}"
 
 # A checked file list avoids process-substitution masking errors from find/sort.
 archives_tmp="$(mktemp "${STATE_DIR}/.ledger-archives.XXXXXX")"
@@ -202,6 +207,5 @@ if (( remove_count > 0 )); then
 fi
 
 echo
-echo -e "  ${YELLOW}The ledger hash has changed. Re-baseline before restarting:${NC}"
-echo "      sudo ./scripts/kaia-baseline.sh"
+echo -e "  ${YELLOW}Restart the gate to monitor the new ledger:${NC}"
 echo "      sudo systemctl start kaia-policy-gate"

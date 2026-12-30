@@ -117,7 +117,7 @@ if ! command -v nft >/dev/null 2>&1; then
 fi
 
 UFW_ACTIVE=0
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -i '^Status: active' >/dev/null; then
     UFW_ACTIVE=1
 fi
 # nftables.service loads /etc/nftables.conf at boot. When it is enabled, that file

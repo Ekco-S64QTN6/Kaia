@@ -21,12 +21,16 @@ RANK = {name: i for i, name in enumerate(LEVELS)}
 
 EVENT_LEVELS: Dict[str, Tuple[str, str]] = {
     # Integrity and containment.
-    "tamper_detected": ("critical", "a protected file differs from the trusted baseline"),
-    "emergency_lockdown_triggered": ("critical", "the network was cut off"),
+    "tamper_detected": ("critical", "a protected file differs from the trusted baseline or repeatedly failed verification"),
+    "tamper_unverifiable": ("high", "a read error prevented an integrity check after a retry"),
+    "emergency_lockdown_triggered": ("critical", "emergency network lockdown was triggered"),
+    "emergency_lockdown_failed": ("critical", "emergency network lockdown could not be confirmed"),
     # Decoys: nothing legitimate touches them.
     "honeypot_canary_read": ("critical", "a canary flag file was read"),
     "honeypot_file_access": ("critical", "a decoy file was opened"),
     "honeypot_port_trigger": ("critical", "a decoy port was contacted"),
+    "lan_honeypot_contact": ("critical", "something contacted a tripwire on the local network"),
+    "lan_device_first_seen": ("low", "a device this network had not shown before"),
     "honeypot_auto_block": ("high", "a decoy reader's peer was blocked"),
     "honeypot_auto_block_failed": ("critical", "a decoy reader's peer could NOT be blocked"),
     # Privilege.
@@ -57,6 +61,7 @@ EVENT_LEVELS: Dict[str, Tuple[str, str]] = {
     # File integrity monitoring.
     "fim_yara_match": ("critical", "a file matched a YARA rule"),
     "fim_daemon_crash": ("high", "the FIM daemon stopped"),
+    "fim_queue_overflow": ("high", "the kernel dropped file events before Kaia could inspect them"),
     "fim_event_processing_failure": ("medium", "a file event could not be processed"),
     "fim_audit_write_failure": ("medium", "a FIM audit record could not be written"),
     "fim_yara_scan_error": ("medium", "a YARA scan failed"),

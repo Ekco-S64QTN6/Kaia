@@ -105,3 +105,21 @@ def test_gate_runs_the_monitor():
     gate = Path("security/policy_gate.py").read_text()
     assert "FirewallStateMonitor(" in gate and 'HostExecutor.execute_diagnostics("nft_list", [])' in gate
     assert "firewall" in control_health.GATE_CONTROLS
+
+
+def test_oversize_publish_never_reports_absence_of_lockdown(tmp_path, health, monkeypatch):
+    path = tmp_path / fs.FILE_NAME
+    monkeypatch.setattr(fs, "MAX_RULESET_BYTES", len(RULESET))
+    fs.FirewallStateMonitor(path, lambda: (True, RULESET + LOCKED, "")).run_once()
+    assert health["firewall"][0] == "failed"
+    assert fs.read_state(path) == (False, "")
+
+
+@pytest.mark.parametrize("data", [
+    '{"success":true,"ruleset":"","written_at":' + '9' * 500 + '}',
+    '[' * 5000 + ']' * 5000,
+])
+def test_bad_ruleset_snapshot_is_unavailable(tmp_path, data):
+    path = tmp_path / "state"
+    path.write_text(data)
+    assert fs.read_state(path, now=1001) is None

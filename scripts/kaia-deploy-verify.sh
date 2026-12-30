@@ -55,6 +55,13 @@ systemctl start kaia-health-check.service; journalctl -u kaia-health-check -n 15
 step "5b. honeypot coverage (expect 5 of 5 decoy/canary files)"
 journalctl -u kaia-policy-gate --since "$START" --no-pager | grep -E "Honeypot inode watches|Could not create filesystem decoy" | tail -3
 
+step "5c. a block works, end to end (documentation address 192.0.2.1, removed again)"
+python3 -I /opt/kaia/scripts/kaia_drill.py; echo "drill exit $?"
+
+step "5d. desktop notifications and network tripwires"
+sudo -u "$USER_NAME" XDG_RUNTIME_DIR="/run/user/$(id -u "$USER_NAME")" systemctl --user is-active kaia-notify.service
+[ -s /etc/kaia/sensors.env ] && grep -q '=.' /etc/kaia/sensors.env && journalctl -u kaia-policy-gate --since "$START" --no-pager | grep -i "lan sensor\|LAN TRIPWIRE" | tail -5
+
 step "6. installed-content attestation (as root)"
 python3 -I -s /opt/kaia/scripts/kaia_package_attest.py; echo "attest exit $?"
 step "6b. against the signed package archives (as the unprivileged timer runs it)"

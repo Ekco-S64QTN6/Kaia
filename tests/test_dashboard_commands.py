@@ -92,3 +92,37 @@ def test_unreadable_history_does_not_report_success(tmp_path, monkeypatch):
         result = web_bridge.dispatch_operator_command(command)
         assert not result["success"]
         assert "[ERROR]" in result["lines"][0]
+
+
+def test_operator_can_remove_one_listed_port_scope(tmp_path, monkeypatch):
+    from scripts.kaia_restore_blocks import collect_blocks
+    monkeypatch.setattr(config, "SECURITY_DB_PATH", str(tmp_path / "events.db"))
+    monkeypatch.setattr(config, "AUDIT_LOG_PATH", str(tmp_path / "ledger.json"))
+    db.initialize_db()
+    gate = policy_gate.PolicyGate()
+    applied = []
+    monkeypatch.setattr(HostExecutor, "execute_mitigation", lambda *scope: (True, "", ""))
+    monkeypatch.setattr(HostExecutor, "execute_unmitigation", lambda *scope: (applied.append(scope) or True, "", ""))
+
+    def send(action, payload, token):
+        response = gate.evaluate_and_execute(dict(payload, action=action, capability_token=token))
+        return response["status"] == "success", response
+
+    monkeypatch.setattr(web_bridge, "send_policy_gate_ipc", send)
+    execute = web_bridge.dispatch_operator_command
+    for suffix in ("", " tcp/443", " udp/443"):
+        assert execute("block 2001:db8::3" + suffix)["success"]
+    assert execute("unblock 2001:db8::3 tcp/443")["success"]
+    assert applied == [("2001:db8::3", "tcp", 443)]
+    assert [(b["protocol"], b["port"]) for b in collect_blocks(config.AUDIT_LOG_PATH)] == [
+        ("all", None), ("udp", 443),
+    ]
+
+
+@pytest.mark.parametrize("cmd", [
+    "block *", "unblock abc", "block 192.0.2.1 tcp/0", "block 192.0.2.1 udp/65536",
+    "unblock 192.0.2.1 icmp/1", "unblock 192.0.2.1 all/53", "block 192.0.2.1 tcp",
+])
+def test_invalid_rule_does_not_mint_a_token(monkeypatch, cmd):
+    monkeypatch.setattr(web_bridge, "generate_capability_token", lambda *a, **kw: pytest.fail("issued token"))
+    assert not web_bridge.dispatch_operator_command(cmd)["success"]

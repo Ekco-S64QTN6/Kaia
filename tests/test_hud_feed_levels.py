@@ -56,6 +56,6 @@ def test_every_hud_script_parses():
     node = shutil.which("node")
     if not node:
         pytest.skip("node not installed")
-    for js in sorted((ROOT / "core/web/static/js").glob("*.js")):
+    for js in sorted((ROOT / "core/web/static/js").rglob("*.js")):
         r = subprocess.run([node, "--check", str(js)], capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, f"{js.name}: {r.stderr}"

@@ -37,13 +37,27 @@ SAMPLE_FILES = ("/etc/pacman.conf", "/etc/fstab", "/etc/hostname", "/etc/locale.
 MAX_SAMPLE_BYTES = 64 * 1024 * 1024
 
 
-def _sha256(path: str) -> str:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+def _sha256(root: str, path: str) -> str:
+    """Stay inside the tree even if a mirror subdirectory is a symlink."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = os.open(root or "/", flags | os.O_DIRECTORY)
     try:
+        parts = path.lstrip("/").split("/")
+        for i, name in enumerate(parts):
+            if name in ("", ".", ".."):
+                raise ValueError("invalid sample path")
+            child = os.open(name, flags if i == len(parts) - 1 else flags | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_SAMPLE_BYTES:
+            raise ValueError("expected a bounded regular file")
         h, total = hashlib.sha256(), 0
         while True:
             chunk = os.read(fd, 1024 * 1024)
             if not chunk:
+                if total != before.st_size or os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
+                    raise ValueError("sample changed during verification")
                 return h.hexdigest()
             total += len(chunk)
             if total > MAX_SAMPLE_BYTES:
@@ -71,39 +85,51 @@ def check(target: str = DEFAULT_TARGET, live_root: str = "", now: float = None,
     ctimes = []
     for name in MARKER_DIRS:
         try:
-            ctimes.append(os.lstat(os.path.join(target, name)).st_ctime)
-        except OSError:
-            pass
-    if not ctimes:
-        return "failed", f"{target} holds no system tree ({', '.join(MARKER_DIRS)} missing)"
+            marker = os.lstat(os.path.join(target, name))
+        except OSError as exc:
+            return "failed", f"cannot verify system directory {target}/{name}: {exc}"
+        if not stat.S_ISDIR(marker.st_mode):
+            return "failed", f"{target}/{name} is not a directory"
+        ctimes.append(marker.st_ctime)
     last_run = max(ctimes)
+    if last_run > now + 5:
+        return "failed", "backup timestamp is in the future"
     age_days = (now - last_run) / 86400
 
-    mismatched, compared = [], 0
+    mismatched, unreadable, matched = [], [], 0
     for path in SAMPLE_FILES:
-        live, copy = live_root + path, target + path
         try:
-            live_st = os.lstat(live)
-            if not stat.S_ISREG(live_st.st_mode) or live_st.st_ctime > last_run:
-                continue  # changed since the backup: a difference would be expected
-            compared += 1
-            if _sha256(live) != _sha256(copy):
-                mismatched.append(path)
+            live_st = os.lstat(live_root + path)
         except FileNotFoundError:
-            if os.path.lexists(live):
-                mismatched.append(path)  # live file exists, the copy does not
-        except (OSError, ValueError):
             continue
+        except OSError:
+            unreadable.append(path)
+            continue
+        if not stat.S_ISREG(live_st.st_mode) or live_st.st_ctime > last_run:
+            continue  # changed since the backup: a difference would be expected
+        try:
+            if _sha256(live_root, path) == _sha256(target, path):
+                matched += 1
+            else:
+                mismatched.append(path)
+        except (OSError, ValueError):
+            unreadable.append(path)
 
     detail = f"last backup {age_days:.1f} days ago ({time.strftime('%Y-%m-%d', time.localtime(last_run))})"
-    detail += f"; {compared - len(mismatched)} of {compared} unchanged sample files match"
-    if mismatched:
-        return "degraded", detail + f"; differ in the backup: {', '.join(mismatched)} (corrupt copy or failing disk)"
+    compared = matched + len(mismatched) + len(unreadable)
+    detail += f"; {matched} of {compared} unchanged sample files match"
+    state = "active"
     if age_days > FAIL_DAYS:
-        return "failed", detail + f"; older than {FAIL_DAYS} days"
-    if age_days > WARN_DAYS:
-        return "degraded", detail + f"; older than {WARN_DAYS} days: run the backup"
-    return "active", detail
+        state, detail = "failed", detail + f"; older than {FAIL_DAYS} days"
+    elif age_days > WARN_DAYS:
+        state, detail = "degraded", detail + f"; older than {WARN_DAYS} days: run the backup"
+    if mismatched:
+        detail += f"; differ in the backup: {', '.join(mismatched)}"
+    if unreadable:
+        detail += f"; cannot verify: {', '.join(unreadable)}"
+    if state == "active" and (mismatched or unreadable):
+        state = "degraded"
+    return state, detail
 
 
 class BackupMonitor:
@@ -120,7 +146,7 @@ class BackupMonitor:
             state, detail = check(self.target, explicit=self.explicit)
         except Exception as e:
             state, detail = "failed", f"backup check raised: {e}"
-        control_health.report("backup", state, detail)
+        control_health.report("backup", state, detail, heartbeat_interval=self.interval)
         if state in ("degraded", "failed"):
             logger.warning("Backup check: %s", detail)
         return state, detail

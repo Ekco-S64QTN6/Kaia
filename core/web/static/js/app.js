@@ -186,7 +186,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const hp = ti.honeypot_status || {};
     setText('st-honeypot', hp.total_triggers ?? '--');
     setClass('st-honeypot', 'stat-value', hp.total_triggers ? 'bad' : '');
-    setText('st-honeypot-sub', hp.last_trigger_ip && hp.last_trigger_ip !== 'None' ? `last ${hp.last_trigger_ip}` : 'no trips');
+    setText('st-honeypot-sub', hp.last_trigger_ip && hp.last_trigger_ip !== 'None' ? `last ${hp.last_trigger_ip}` : hp.total_triggers === null ? 'events unreadable' : 'no trips');
 
     setText('st-sandbox', con.sandbox_tier || '--');
     setText('st-cgroup', `${con.cgroup_cpu ?? '-'} cpu · ${con.cgroup_mem ?? '-'}`);
@@ -260,7 +260,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('net-strip').innerHTML =
       `<span class="item">Kaia blocks <b>${esc(ti.active_blocks ?? '--')}</b></span>`
       + `<span class="item">host drop rules <b>${esc(rc.input ?? '-')}</b> in · <b>${esc(rc.forward ?? '-')}</b> fwd · <b>${esc(rc.output ?? '-')}</b> out</span>`
-      + `<span class="item">Honeypot <b class="${hp.total_triggers ? 'bad' : ''}">${esc(hp.total_triggers ?? 0)}</b> trips</span>`
+      + `<span class="item">Honeypot <b class="${hp.total_triggers ? 'bad' : ''}">${esc(hp.total_triggers ?? '--')}</b> trips</span>`
       + (ti.gate_offline ? '<span class="item"><b class="bad">GATE OFFLINE: firewall state unverified</b></span>' : '');
 
     const blocks = ti.recent_blocks || [];
@@ -269,9 +269,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (blocksBox) blocksBox.classList.toggle('is-empty', !blocks.length);
     tBlocks.render(blocks.map((b) => {
       const ip = b.ip || b.target || b.address || '?';
-      const reason = b.reason || b.rule || b.source || '';
-      const when = b.timestamp || b.time || b.blocked_at || '';
-      return `<tr><td>${esc(ip)}</td><td class="mid">${esc(reason)}</td><td class="dim">${esc(when ? ago(when) : '--')}</td></tr>`;
+      const about = [b.geo && b.geo !== 'Unknown' ? b.geo : '', ...(b.tags || []),
+        (b.ports || []).length ? `ports ${b.ports.join(', ')}` : ''].filter(Boolean).join(' · ') || 'nothing on file';
+      return `<tr><td>${esc(ip)}</td><td class="mid">${esc(about)}</td><td class="dim">${esc(b.blocked_at ? ago(b.blocked_at) : '--')}</td></tr>`;
     }), 'No recent blocks');
 
     const listen = snap.listening || [];

@@ -191,3 +191,58 @@ def test_decoy_network_setup_refuses_partial_state_and_verifies_existing_state()
     assert "verify_namespace_link_up" in script
     assert "verify_namespace_loopback_up" in script
 
+
+
+def test_installer_leaves_personal_files_out_of_deployed_tree(tmp_path):
+    """Run just the installer's copy step on two private temporary trees."""
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which("rsync"):
+        pytest.skip("rsync unavailable")
+    source, dest = tmp_path / "source", tmp_path / "deployment"
+    dest.mkdir()
+    private = [
+        "core/personal_context/notes.txt", "core/data/books/example.pdf",
+        ".aws/private", ".codex/session", ".agents/local", ".env", ".env.local",
+        "logs/kaia.log", "debug.log", ".venv/bin/python", "storage/security/test.db",
+    ]
+    public = ["security/policy_gate.py", "core/data/guide.md", "main.py", "scripts/install_services.sh"]
+    for name in private + public:
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    script = Path("scripts/install_services.sh").read_text()
+    command = script[script.index("rsync -a --delete"):].split("\n\n", 1)[0]
+    subprocess.run(["bash", "-eu", "-c", command], check=True, timeout=10, env={
+        "PATH": "/usr/bin:/bin", "KAIA_PROJECT_DIR": str(source), "DEPLOY_DIR": str(dest),
+    })
+    assert all((dest / name).is_file() for name in public)
+    assert not [name for name in private if (dest / name).exists()]
+
+
+def test_upgrade_preserves_existing_private_data_without_publishing_it(tmp_path):
+    import subprocess
+    from stat import S_IMODE
+
+    deploy = tmp_path / "deployment"
+    deploy.mkdir()
+    for name in ("logs", ".aws", ".codex", ".agents", "core/personal_context", "core/data/books", "storage"):
+        folder = deploy / name
+        folder.mkdir(parents=True)
+        folder.chmod(0o750)
+        (folder / "fixture").write_text("retained")
+    for name in ("main.py", ".env.local", "trace.log.1"):
+        (deploy / name).write_text("example")
+    script = Path("scripts/install_services.sh").read_text()
+    start = script.index('find "$DEPLOY_DIR"', script.index("# Older installers"))
+    command = script[start:script.index('\nchmod 755 "$DEPLOY_DIR"/scripts', start)]
+    subprocess.run(["bash", "-eu", "-c", command], check=True, timeout=5,
+                   env={"DEPLOY_DIR": str(deploy), "PATH": "/usr/bin:/bin"})
+    for sample in deploy.rglob("fixture"):
+        assert sample.read_text() == "retained"
+        expected = 0o750 if sample.parent.name == "storage" else 0o700
+        assert S_IMODE(sample.parent.stat().st_mode) == expected
+    assert S_IMODE((deploy / ".env.local").stat().st_mode) == 0o600
+    assert S_IMODE((deploy / "trace.log.1").stat().st_mode) == 0o600
+    assert S_IMODE((deploy / "main.py").stat().st_mode) == 0o644

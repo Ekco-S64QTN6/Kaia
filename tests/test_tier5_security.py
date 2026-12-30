@@ -271,11 +271,10 @@ def test_tamper_detector_sqlite_hash(tmp_path):
     detector.append_only_files = []
     
     # 1. Verify row count
-    row_count = detector._get_sqlite_row_count(db_path)
+    _, h1, row_count = detector._sqlite_hashes(db_path)
     assert row_count == 1
     
     # 2. Verify hash is generated
-    h1 = detector._compute_sqlite_prefix_hash(db_path, row_count)
     assert len(h1) == 64  # SHA-256 hex digest length
     
     # 3. Simulate normal database append (new row)
@@ -289,7 +288,7 @@ def test_tamper_detector_sqlite_hash(tmp_path):
     conn.close()
     
     # 4. Content hash of the original first row should not change
-    h2 = detector._compute_sqlite_prefix_hash(db_path, row_count)
+    h2 = detector._sqlite_hashes(db_path, row_count)[0]
     assert h1 == h2  # Hash of first row remains identical despite new row append
     
     # 5. Modify the baseline row (tampering simulation)
@@ -300,7 +299,7 @@ def test_tamper_detector_sqlite_hash(tmp_path):
     conn.close()
     
     # 6. Verify hash mismatch detects modification
-    h3 = detector._compute_sqlite_prefix_hash(db_path, row_count)
+    h3 = detector._sqlite_hashes(db_path, row_count)[0]
     assert h1 != h3  # Tamper detected!
 
 

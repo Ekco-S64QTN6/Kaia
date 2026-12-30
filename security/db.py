@@ -1,5 +1,8 @@
 import hashlib
+import os
 import sqlite3
+import stat
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import uuid
 import logging
@@ -7,6 +10,25 @@ import threading
 import config
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def open_audit_ledger(path):
+    """Open one append descriptor for preflight, startup or a record write.
+
+    Read access lets the writer detect an incomplete final line. O_NONBLOCK
+    prevents a FIFO at this path from hanging the gate before the type check.
+    """
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = os.open(path, flags, 0o640)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("audit ledger must be a single-link regular file")
+        yield fd, info.st_size
+    finally:
+        os.close(fd)
+
 
 def initialize_db():
     """Initializes the append-only security events database."""
@@ -36,6 +58,31 @@ def initialize_db():
     conn.close()
     logger.info("Security events database initialized.")
     _report_db_health(True, "initialized")
+
+
+_held_open = None
+
+
+def hold_open() -> None:
+    """Keep one idle connection for as long as the gate runs.
+
+    Every event is written over a connection of its own. When the last one
+    closes SQLite removes the -wal and -shm files, and a reader who may not
+    create them again (the dashboard and the notifier, run by the owner) cannot
+    open the database at all: it looked empty instead.
+    """
+    global _held_open
+    release()
+    _held_open = sqlite3.connect(config.SECURITY_DB_PATH, check_same_thread=False)
+    _held_open.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+
+
+def release() -> None:
+    """Let the last writer fold the WAL into the database."""
+    global _held_open
+    if _held_open is not None:
+        _held_open.close()
+        _held_open = None
 
 
 def consume_capability_token(signature: str, expires_at: datetime) -> tuple[bool, str | None]:

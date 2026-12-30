@@ -12,15 +12,15 @@ PATH="$PWD/.venv/bin:$PATH" bash scripts/run_ci_tests.sh
 ```
 
 That is the suite CI runs (Python 3.12 in `.github/workflows/security-regressions.yml`).
-Running a single file needs the import paths: `PYTHONPATH=.:core pytest tests/<file>.py`.
+`pytest.ini` supplies the import paths for `pytest` and `pytest tests/<file>.py`.
 
 - The local `.venv` is Python 3.14. A test that passes in CI can still fail here
   if it relies on interpreter limits (see the nesting test below).
-- `tests/test_advanced_security.py` is a legacy integration test outside the CI
-  list. It fails on its own and leaves module state behind, so
-  `tests/test_capability_token_replay.py` fails when run *after* it in one
-  `pytest tests/` session. Both were already true before 2026-10-30; neither is a
-  regression. Use the CI script.
+- The advanced security and CLI heuristic tests run in CI with private fixtures.
+- `tests/test_firewall_lifecycle.py` runs real nft commands inside disposable
+  network namespaces when available. Preserve its isolation checks. Native
+  `nft add` handles existing tables and chains. The `-exist` flag prevents
+  nft from parsing the command.
 - **Stale bytecode can fake a result.** Swapping a source file for one of the
   same length within the same second leaves Python using the old `.pyc`. When a
   test result makes no sense after an edit, delete `__pycache__` first.
@@ -99,9 +99,10 @@ Committed together, after reviewing ChatGPT's PRs #85–#89.
   "first remote address" logic blamed — and persistently auto-blocked — whatever
   unrelated connection came first (an API, Discord, GitHub). Now: socket inodes
   from `/proc/<pid>/fd`, walking only to the grandparent (reverse shell, ssh,
-  agent → its API). Unknown ownership means no block. Consequence: if an agent
-  *you* run reads a decoy, its model API endpoint gets blocked — by design for a
-  hijacked agent; lift it with the HUD unblock. Never self-test a canary from an
+  agent → its API). Unknown ownership means no block, which is
+  always the case on the installed unit (see 2026-12-29). With the capability to look,
+  an agent *you* run that reads a decoy would have its model API blocked; the HUD
+  unblock lifts it. Never self-test a canary from an
   AI agent session.
 
 - **The privilege watch is alert-only by design.** `security/privilege_watch.py`
@@ -113,7 +114,7 @@ Committed together, after reviewing ChatGPT's PRs #85–#89.
   `tests/test_privilege_watch.py` guards both properties.
 - **Every test file must be in `scripts/run_ci_tests.sh`.** CI ran green for a whole
   PR (#95) without ever running its new test file. `tests/test_ci_covers_all_tests.py`
-  now fails on an unlisted file; legacy host-dependent scripts are excluded by name.
+  now fails on an unlisted file.
 
 ## Fixes that must not be reverted (2026-11-14)
 
@@ -125,9 +126,8 @@ From a full review against the live host. Tests named below guard each.
   "dispatched successfully": the response path had never worked.
   `tests/test_honeypot_auto_block.py` sends the request through the real gate handler.
   → **A response path needs a test that reads the gate's answer, not one that checks a
-  request was sent.** Automatic blocking is therefore live from the first deploy after
-  this date, which makes the warning above real: never self-test a canary from an AI
-  agent session.
+  request was sent.** Never self-test a canary from an AI agent session, and never export
+  `$HOME` or `/root` into a virtual machine or container: looking at the file there counts.
 - **Discovery reopens its capture socket** (`network_discovery.py:_run`). The gate
   starts before Wi-Fi; one `ENETDOWN` ended the thread for four days. Do not turn the
   retry back into a `break`. `tests/test_network_discovery_reconnect.py`.
@@ -145,6 +145,28 @@ From a full review against the live host. Tests named below guard each.
   Learning it silently let a burst hide what ran next.
 - **`tests/conftest.py` pins `kernel_build_tree_present`.** Tests must not read
   `/lib/modules` of the machine they run on.
+
+## Fixes that must not be reverted (2026-12-29)
+
+- **Program starts come from `sched_process_exec`, not from `sys_enter_execve`.** Syscall entry
+  also reports every `PATH` folder a shell tries in vain. At least 843 of 1,399 alerts were that, and
+  each made a path "known" where nothing had ever run. `tests/test_probe_events.py`.
+- **Baselines learn the program (`mm->exe_file`), not `comm`,** which any thread sets for itself.
+  A change to what is learned raises `STATE_VERSION`, and learning starts again.
+- **The gate holds the event database open** (`db.hold_open`), and readers go through
+  `security/readonly_db.py`. SQLite removes `-wal` and `-shm` with the last connection, and a reader
+  without write access then cannot open the file. The dashboards showed that as zero events.
+  `tests/test_readonly_db.py`. → **A reading that failed is `None` and shown as unreadable, never 0.**
+- **A decoy hit is `observed`.** The installed unit has no `CAP_SYS_PTRACE`, cannot read the reader's
+  sockets, and so blocks nobody. Do not write "blocked" without the gate's answer, and do not add the
+  capability: the owner decided on 2026-12-29 that automatic blocking stays off, because it would
+  cut off the API of an agent they run themselves.
+- **A block is two rules in one `nft` command,** and `kaia_block_rule_count` counts one of them.
+- **The tripwire's unit cannot filter `execve`:** systemd needs it to start the program (203/EXEC).
+  `NoExecPaths=` does that job. The gate asks and the sensor answers; keep `connect` filtered.
+  Everything a sensor says is untrusted, signed or not.
+- **A unit file is proven by starting it.** The two mistakes in this change that no test had caught
+  were found by running the units on the host's kernel in a throwaway virtual machine.
 
 ## Reviewed and correct — do not "fix"
 

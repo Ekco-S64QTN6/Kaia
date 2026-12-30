@@ -40,9 +40,11 @@ def _snapshot_block() -> str:
     return LOCKDOWN[start:end]
 
 
-def _run_snapshot(tmp_path, already_locked: bool) -> Path:
+def _run_snapshot(tmp_path, already_locked: bool, older=()) -> Path:
     state = tmp_path / "state"
     state.mkdir()
+    for name in older:
+        (state / name).write_text(HOST_RULESET)
     snapshot = state / "pre-lockdown.nft"
     snapshot.write_text(HOST_RULESET)
     bindir = tmp_path / "bin"
@@ -77,6 +79,15 @@ def test_repeat_lockdown_keeps_the_existing_snapshot(tmp_path):
     snapshot = _run_snapshot(tmp_path, already_locked=True)
     assert snapshot.read_text() == HOST_RULESET, "the restore point was overwritten by the lockdown ruleset"
     assert not list(snapshot.parent.glob("pre-lockdown-*.nft")), "no history copy of a lockdown ruleset"
+
+
+def test_only_the_newest_history_copies_are_kept(tmp_path):
+    older = [f"pre-lockdown-202601{day:02}-120000-000000000.nft" for day in range(1, 15)]
+    keep = ["pre-lockdown-notes.nft", "baseline.sha256"]
+    snapshot = _run_snapshot(tmp_path, already_locked=False, older=older + keep)
+    left = sorted(p.name for p in snapshot.parent.glob("pre-lockdown-[0-9]*.nft"))
+    assert len(left) == 10 and left[:9] == older[-9:]      # nine old ones and the one just made
+    assert snapshot.exists() and all((snapshot.parent / name).exists() for name in keep)
 
 
 def test_unlock_ignores_a_snapshot_that_is_the_lockdown(tmp_path):

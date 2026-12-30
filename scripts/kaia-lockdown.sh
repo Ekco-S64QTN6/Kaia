@@ -141,6 +141,9 @@ elif [ -n "$snapshot_tmp" ] && nft list ruleset > "$snapshot_tmp" 2>/dev/null &&
         fi
         if [ -n "$history_tmp" ]; then rm -f -- "$history_tmp"; fi
     fi
+    # Nothing ever removed these. The names sort by time: keep the newest ten.
+    find "$STATE_DIR" -maxdepth 1 -type f -name 'pre-lockdown-[0-9]*.nft' -print0 2>/dev/null |
+        sort -z | head -z -n -10 | xargs -0 -r rm -f --
 
     if mv -f -- "$snapshot_tmp" "$SNAPSHOT"; then
         snapshot_tmp=""
@@ -192,7 +195,7 @@ if ! nft -f "$LOCKDOWN_RULES"; then
 fi
 
 for chain in input forward output; do
-    if ! nft list chain inet kaia_lockdown "$chain" 2>/dev/null | grep -q 'policy drop'; then
+    if ! nft list chain inet kaia_lockdown "$chain" 2>/dev/null | grep 'policy drop' >/dev/null; then
         logger -t kaia-lockdown "ERROR: lockdown verification failed for chain $chain"
         echo -e "${COLOR_RED}ERROR: lockdown verification failed for chain $chain.${COLOR_RESET}" >&2
         exit 1

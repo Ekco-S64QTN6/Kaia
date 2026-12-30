@@ -69,3 +69,17 @@ def test_script_sentinel_does_not_block_on_fifo(tmp_path):
     os.mkfifo(pipe)
 
     assert telemetry_daemon.ScriptSentinelHandler._hash_script_no_follow(str(pipe)) == "unknown"
+
+
+def test_script_sentinel_inspects_atomic_replacement_destination(tmp_path, monkeypatch):
+    from watchdog.events import FileMovedEvent
+    ignored = tmp_path / ".draft"
+    final = tmp_path / "finished.sh"
+    contents = b"#!/bin/sh\n"
+    ignored.write_bytes(contents)
+    ignored.replace(final)
+    events = []
+    monkeypatch.setattr(telemetry_daemon, "log_security_event", lambda **kw: events.append(kw))
+    telemetry_daemon.ScriptSentinelHandler().dispatch(FileMovedEvent(str(ignored), str(final)))
+    assert len(events) == 1 and events[0]["actor"] == str(final)
+    assert events[0]["payload_hash"] == hashlib.sha256(contents).hexdigest()

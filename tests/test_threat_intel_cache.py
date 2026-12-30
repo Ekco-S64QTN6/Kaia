@@ -39,7 +39,8 @@ def test_internetdb_404_is_cached_as_a_negative_result(monkeypatch, tmp_path):
     _redirect_cache(monkeypatch, tmp_path)
     calls = []
 
-    def not_found(url, timeout, stream):
+    def not_found(url, timeout, stream, allow_redirects):
+        assert allow_redirects is False
         calls.append((url, timeout, stream))
         return SimpleNamespace(status_code=404)
 
@@ -87,7 +88,8 @@ def test_rate_limit_serializes_real_request_calls_across_threads(monkeypatch):
         with clock_lock:
             clock["now"] += seconds
 
-    def fake_get(url, timeout, stream):
+    def fake_get(url, timeout, stream, allow_redirects):
+        assert allow_redirects is False
         assert stream is True
         with request_lock:
             request_starts.append(monotonic())
@@ -199,7 +201,8 @@ def test_internetdb_response_uses_streaming_and_closes_after_valid_json(monkeypa
     closed = []
     payload = b'{"ports": [80, 443], "hostnames": ["example.test"]}'
 
-    def fake_get(url, timeout, stream):
+    def fake_get(url, timeout, stream, allow_redirects):
+        assert allow_redirects is False
         calls.append({"url": url, "timeout": timeout, "stream": stream})
         return SimpleNamespace(
             status_code=200,
@@ -244,3 +247,95 @@ def test_cve_store_ships_no_invented_cves(tmp_path, monkeypatch):
     assert [r[0] for r in conn.execute("SELECT cve_id FROM vulns")] == ["CVE-2024-0001"]
     conn.close()
     assert threat_intel.lookup_cve_details("CVE-2026-1234")["cvss"] == "N/A"
+
+
+def test_lookups_use_read_only_connections_and_leave_other_stores_alone(monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    _redirect_cache(monkeypatch, tmp_path)
+    ti = threat_intel
+    ip = "8.8.8.8"
+    ti.update_ip_reputation(ip, 42, ["known"])
+    ti._cache_internetdb_result(ip, {"ports": [443]})
+    with closing(sqlite3.connect(ti.CVE_DB_PATH)) as conn:
+        conn.execute("INSERT INTO vulns VALUES ('CVE-2024-0001', 5.0, '3.1', 'imported')")
+        conn.commit()
+    real = sqlite3.connect
+    opened = []
+
+    def read_only(uri, /, **kwargs):
+        assert kwargs["uri"] and uri.endswith("?mode=ro")
+        opened.append(uri)
+        return real(uri, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", read_only)
+    monkeypatch.setattr(ti, "_fetch_internetdb_api", lambda ip: pytest.fail("fresh cache"))
+    assert ti.get_ip_reputation(ip)["score"] == 42
+    assert ti.lookup_cve_details("CVE-2024-0001")["details"] == "imported"
+    assert ti.lookup_internetdb(ip)["ports"] == [443]
+    assert len(opened) == 3
+
+
+def test_missing_local_stores_are_not_created_by_readers(tmp_path, monkeypatch):
+    for name in ("THREAT_INTEL_DIR", "REPUTATION_DB_PATH", "CVE_DB_PATH", "INTERNETDB_PATH"):
+        monkeypatch.setattr(threat_intel, name, str(tmp_path / name))
+    assert not threat_intel.get_ip_reputation("192.0.2.1")["cached"]
+    assert threat_intel.lookup_cve_details("CVE-2024-0001")["cvss"] == "N/A"
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("body", [
+    b'{"error":"unavailable"}', b'{"_kaia_not_found":true}', b'{"ports":"22"}',
+    b'{"ip":"1.1.1.1","ports":[443]}', b'[' * 5000 + b']' * 5000,
+])
+def test_invalid_feed_never_replaces_valid_stale_evidence(tmp_path, monkeypatch, body):
+    import sqlite3
+    from contextlib import closing
+    _redirect_cache(monkeypatch, tmp_path)
+    ti = threat_intel
+    ip = "8.8.8.8"
+    ti._cache_internetdb_result(ip, {"ports": [80]})
+    with closing(sqlite3.connect(ti.INTERNETDB_PATH)) as conn:
+        conn.execute("UPDATE data SET last_updated = '2000-01-01T00:00:00Z'")
+        conn.commit()
+    response = SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+                               iter_content=lambda chunk_size: iter([body]))
+    monkeypatch.setattr(ti.requests, "get", lambda *a, **kw: response)
+    for _ in range(2):
+        result = ti.lookup_internetdb(ip)
+        assert result["source"] == "stale_cache" and result["ports"] == [80]
+
+
+def test_scoped_address_never_discloses_interface_name(tmp_path, monkeypatch):
+    _redirect_cache(monkeypatch, tmp_path)
+    monkeypatch.setattr(threat_intel.requests, "get", lambda *a, **kw: pytest.fail("external request"))
+    address = "2606:4700:4700::1111%local-interface"
+    assert threat_intel.lookup_internetdb(address)["source"] == "invalid"
+    assert threat_intel._fetch_internetdb_api(address) == {}
+
+
+def test_bad_timestamp_and_port_types_do_not_produce_fresh_evidence():
+    for value in (123, b"no-date", "2099-01-01T00:00:00Z"):
+        assert threat_intel._is_cache_stale(value)
+    data = {"ports": [1.5, float("inf"), True, "22", 443], "tags": "not-a-list"}
+    fields = threat_intel.sanitize_internetdb_fields(data)
+    assert fields["ports"] == [22, 443] and fields["tags"] == []
+
+
+def test_legacy_internetdb_is_read_without_migration_until_refresh(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    path = tmp_path / "cache.db"
+    monkeypatch.setattr(threat_intel, "INTERNETDB_PATH", str(path))
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE data (ip TEXT PRIMARY KEY, ports TEXT, hostnames TEXT, tags TEXT, vulns TEXT, cpes TEXT)")
+        conn.execute("INSERT INTO data(ip,ports) VALUES ('8.8.8.8','80')")
+        conn.commit()
+    original = path.read_bytes()
+    monkeypatch.setattr(threat_intel, "_fetch_internetdb_api", lambda ip: {})
+    result = threat_intel.lookup_internetdb("8.8.8.8")
+    assert result["source"] == "stale_cache" and result["ports"] == [80]
+    assert path.read_bytes() == original
+    monkeypatch.setattr(threat_intel, "_fetch_internetdb_api", lambda ip: {"ports": [443]})
+    assert threat_intel.lookup_internetdb("8.8.8.8")["source"] == "api"
+    assert threat_intel.lookup_internetdb("8.8.8.8")["ports"] == [443]

@@ -70,8 +70,8 @@ def dispatch(cmd_line: str, *, session_id: str, send, issue, diagnostics) -> Dic
             output_lines = [
                 "KAIA CYBER-SENTINEL COMMAND INTERFACE",
                 "=====================================",
-                "  block <ip>                    - Block threat IP via nftables & Policy Gate",
-                "  unblock <ip>                  - Remove IP from firewall block table",
+                "  block <ip> [protocol/port]    - Block all traffic or a scope like tcp/443",
+                "  unblock <ip> [protocol/port]  - Remove the exact rule shown by list recent blocks",
                 "  show rules                    - Inspect active nftables DROP rules",
                 "  show audit [--since <Nh>]     - Query recent security audit records",
                 "  show assets                   - List passive LAN discovered entities",
@@ -96,24 +96,36 @@ def dispatch(cmd_line: str, *, session_id: str, send, issue, diagnostics) -> Dic
             return {"success": True, "command": raw_cmd, "lines": output_lines}
 
         elif cmd in ("block", "unblock"):
-            if len(args) != 1:
-                return {"success": False, "command": raw_cmd, "lines": [f"Usage: {cmd} <ip>"]}
-            ip = args[0]
+            protocol, port = "all", None
+            try:
+                if len(args) not in (1, 2):
+                    raise ValueError
+                ip = firewall_state.parse_rule_address(args[0]).compressed
+                if len(args) == 2:
+                    scope = re.fullmatch(r"(tcp|udp)/([0-9]{1,5})", args[1].lower())
+                    if not scope:
+                        raise ValueError
+                    protocol, port = scope[1], int(scope[2])
+                    firewall_state.validate_rule_scope(protocol, port)
+            except ValueError:
+                return {"success": False, "command": raw_cmd,
+                        "lines": [f"Usage: {cmd} <ip> [tcp/<port> or udp/<port>] (port 1–65535)"]}
+            target = f"{ip} {protocol}/{port}" if port else ip
             action = f"{cmd}_ip"
             token = issue(action, ip, duration_seconds=15)
             payload = {
                 "target_ip": ip,
-                "protocol": "all",
-                "port": None,
+                "protocol": protocol,
+                "port": port,
                 "justification": f"operator requested firewall {cmd}",
                 "session_id": session_id,
             }
             approved, resp = send(action, payload, token)
             if approved:
                 if cmd == "block":
-                    output_lines.append(f"[APPROVED] Threat IP {ip} successfully blocked.")
+                    output_lines.append(f"[APPROVED] Firewall block applied for {target}.")
                 else:
-                    output_lines.append(f"[APPROVED] Firewall block for {ip} removed or already absent.")
+                    output_lines.append(f"[APPROVED] Firewall block for {target} removed or already absent.")
                 if resp.get("stdout"):
                     output_lines.append(resp["stdout"])
             else:
@@ -229,6 +241,10 @@ def dispatch(cmd_line: str, *, session_id: str, send, issue, diagnostics) -> Dic
                 output_lines.append("  • IP Reputation: not rated (no local reputation record)")
             if shodan.get("source") in ("non-global", "invalid"):
                 output_lines.append("  • InternetDB: not queried (private or non-global address)")
+            elif shodan.get("source") == "none":
+                output_lines.append("  • InternetDB: unavailable, no cached result")
+            elif shodan.get("source") == "stale_cache":
+                output_lines.append("  • InternetDB: unavailable, showing stale cached data")
             elif not shodan.get("found"):
                 output_lines.append("  • InternetDB: no record")
             if shodan.get("ports"):

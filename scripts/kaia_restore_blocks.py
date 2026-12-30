@@ -18,7 +18,6 @@ Exit: 0 when no blocks are active or all recorded blocks restore successfully.
 Exit: 1 when the ledger cannot be safely read or any firewall restore fails.
 The oneshot reports failure in systemd but is not a hard dependency that blocks boot.
 """
-import ipaddress
 import json
 import logging
 import os
@@ -29,14 +28,14 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core"))
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+from security.firewall_state import MAX_LEDGER_LINE_BYTES, parse_rule_address, validate_rule_scope
+
 logger = logging.getLogger("kaia-restore-blocks")
 
 # Bound per-record parsing and in-memory desired state. The ledger itself remains
 # append-only; operators should monitor its growth as part of the host checklist.
 DEFAULT_MAX_BLOCKS = 500
 HARD_MAX_BLOCKS = 10_000
-MAX_LEDGER_LINE_BYTES = 16 * 1024
 
 
 def _parse_max_blocks(raw: str) -> int:
@@ -70,7 +69,7 @@ def _effective_rule_key(ip: str, protocol: str, port, action: str = "block_ip"):
     Preserve those historical semantics when replaying blocks. New unblock
     requests are stricter, because ambiguity must never delete a broader rule.
     """
-    address = ipaddress.ip_address(ip).compressed
+    address = parse_rule_address(ip).compressed
     if protocol not in ("all", "tcp", "udp"):
         raise ValueError("unsupported protocol")
     if port is not None and (
@@ -79,10 +78,7 @@ def _effective_rule_key(ip: str, protocol: str, port, action: str = "block_ip"):
         raise ValueError("invalid port")
 
     if action == "unblock_ip":
-        if protocol == "all" and port is not None:
-            raise ValueError("port may only be specified with tcp or udp")
-        if protocol in ("tcp", "udp") and port is None:
-            raise ValueError("a port is required when protocol is tcp or udp")
+        validate_rule_scope(protocol, port)
         effective_protocol, effective_port = protocol, port
     elif protocol in ("tcp", "udp") and port is not None:
         effective_protocol, effective_port = protocol, port
@@ -103,8 +99,21 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
     or failed operations never change desired state. Limit the final result
     only: later removals can bring an older rule back into the newest set.
     """
-    if max_blocks is None:
-        max_blocks = MAX_BLOCKS
+    rules = _active_rules(ledger_path, MAX_BLOCKS if max_blocks is None else max_blocks)
+    return [{"target_ip": ip, "protocol": proto, "port": port or None} for ip, proto, port, _ in rules]
+
+
+def rotation_seed(ledger_path: str) -> list:
+    """Keep the active approvals in ledger order, without copying old bearer tokens."""
+    rules = _active_rules(ledger_path, HARD_MAX_BLOCKS, rotating=True)
+    return [{
+        "timestamp": timestamp, "result": "approved",
+        "request": {"action": "block_ip", "target_ip": ip, "protocol": proto, "port": port or None},
+        "reason": "Active block carried forward at ledger rotation",
+    } for ip, proto, port, timestamp in rules]
+
+
+def _active_rules(ledger_path: str, max_blocks: int, *, rotating: bool = False) -> list:
     if (
         isinstance(max_blocks, bool)
         or not isinstance(max_blocks, int)
@@ -118,6 +127,8 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
     try:
         fd = os.open(ledger_path, flags)
     except FileNotFoundError:
+        if rotating:
+            raise
         logger.info("No audit ledger at %s; nothing to restore.", ledger_path)
         return []
     except OSError:
@@ -131,6 +142,8 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError(f"Audit ledger is not a regular file: {ledger_path}")
+        if metadata.st_nlink != 1:
+            raise ValueError(f"Audit ledger must be a single-link file: {ledger_path}")
         with os.fdopen(fd, "rb") as f:
             fd = -1  # fdopen owns and closes the descriptor
             while True:
@@ -176,30 +189,36 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
                     malformed += 1
                     continue
 
+                timestamp = rec.get("timestamp", "")
+                if not isinstance(timestamp, str) or len(timestamp) > 64:
+                    timestamp = ""
                 if spill is None:
                     active.pop(key, None)
                     if action == "block_ip":
-                        active[key] = None
+                        active[key] = timestamp
                     if len(active) <= max_blocks:
                         continue
                     # Only an overflow needs a private, temporary database.
                     # Insertion order (rowid) tracks the last block per key.
                     spill = sqlite3.connect("")
-                    spill.execute("CREATE TABLE rules (ip TEXT, proto TEXT, port INTEGER, UNIQUE(ip, proto, port))")
-                    spill.executemany("INSERT INTO rules VALUES (?,?,?)", active)
+                    spill.execute("CREATE TABLE rules (ip TEXT, proto TEXT, port INTEGER, ts TEXT, UNIQUE(ip, proto, port))")
+                    spill.executemany("INSERT INTO rules VALUES (?,?,?,?)",
+                                      ((*k, ts) for k, ts in active.items()))
                     active.clear()
                 elif action == "unblock_ip":
                     spill.execute("DELETE FROM rules WHERE ip=? AND proto=? AND port=?", key)
                 else:
-                    spill.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", key)
+                    spill.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?,?)", (*key, timestamp))
 
         if spill is None:
-            keys = list(active)
+            keys = [(*k, ts) for k, ts in active.items()]
         else:
             keys = spill.execute(
-                "SELECT ip, proto, port FROM rules ORDER BY rowid DESC LIMIT ?", (max_blocks + 1,)
+                "SELECT ip, proto, port, ts FROM rules ORDER BY rowid DESC LIMIT ?", (max_blocks + 1,)
             ).fetchall()
             if len(keys) > max_blocks:
+                if rotating:
+                    raise ValueError(f"Cannot rotate with more than {max_blocks} active rules")
                 keys.pop()
                 logger.warning("Active-rule replay limit %d exceeded; older active rules were omitted.", max_blocks)
             keys.reverse()
@@ -211,7 +230,7 @@ def collect_blocks(ledger_path: str, *, max_blocks: int = None) -> list:
 
     if malformed:
         logger.warning("Skipped %d malformed or oversized ledger record(s).", malformed)
-    return [{"target_ip": ip, "protocol": proto, "port": port or None} for ip, proto, port in keys]
+    return keys
 
 def main() -> int:
     try:
@@ -252,4 +271,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    if len(sys.argv) == 3 and sys.argv[1] == "--rotation-seed":
+        for record in rotation_seed(sys.argv[2]):
+            print(json.dumps(record, separators=(",", ":")))
+        sys.exit(0)
+    if len(sys.argv) != 1:
+        sys.exit("Usage: kaia_restore_blocks.py [--rotation-seed LEDGER]")
     sys.exit(main())

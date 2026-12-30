@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # Deterministic regression suite shared by CI and local development.
-# Legacy/manual integration scripts are intentionally not included because they
-# assume a running systemd host, populated runtime databases, or heavyweight
-# optional application services.
+# tests/test_ci_covers_all_tests.py keeps the explicit list in sync with tests/.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -12,6 +10,8 @@ tests=(
   tests/test_ci_workflow.py
   tests/test_config_system_state_paths.py
   tests/test_database_utils.py
+  tests/test_advanced_security.py
+  tests/test_heuristics.py
   tests/test_diagnostics_read_only.py
   tests/test_host_executor_absolute_paths.py
   tests/test_host_executor_path_containment.py
@@ -62,6 +62,7 @@ tests=(
   tests/test_decoy_provisioning.py
   tests/test_deploy_verify_script.py
   tests/test_firewall_state.py
+  tests/test_firewall_lifecycle.py
   tests/test_ebpf_kernel_upgrade.py
   tests/test_hud_feed_levels.py
   tests/test_signed_package_attestation.py
@@ -79,6 +80,13 @@ tests=(
   tests/test_hud_desktop_app.py
   tests/test_hud_network_radar.py
   tests/test_reset_history.py
+  tests/test_probe_events.py
+  tests/test_decoy_event_wording.py
+  tests/test_dashboard_readings.py
+  tests/test_document_index.py
+  tests/test_lan_sensors.py
+  tests/test_notify.py
+  tests/test_readonly_db.py
   tests/test_ci_covers_all_tests.py
 )
 

@@ -1,16 +1,18 @@
 import contextlib
 import logging
 import os
+import pwd
 import re
 import string
 import time
-from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from datetime import UTC, datetime, timedelta
+from typing import Any, Dict, Literal, Tuple
 
 from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import (
     Column, DateTime, ForeignKey, Index, Integer, MetaData, Table, Text,
-    UniqueConstraint, create_engine, func, inspect as sqlalchemy_inspect, select
+    UniqueConstraint, create_engine, func, inspect as sqlalchemy_inspect, or_, select
 )
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
@@ -31,7 +33,6 @@ DB_URL_OBJECT = URL.create(
     host=DB_HOST,
     database=DB_NAME
 )
-DB_PATH = str(DB_URL_OBJECT)
 
 engine = None
 Session = None
@@ -95,30 +96,73 @@ def match_query_category(clean_query: str) -> str:
 
     return "unknown"
 
+class MemoryQuery(BaseModel):
+    """The model can propose filters, never SQL, identifiers or a user ID."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: Literal["facts", "preferences", "history"]
+    operation: Literal["list", "count"] = "list"
+    contains: str = Field(default="", max_length=256)
+    since_days: int | None = Field(default=None, ge=1, le=3650)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+def query_memory(user_id: str, proposal: dict) -> str:
+    """Compile a validated memory request into a parameterized, read-only query."""
+    query = MemoryQuery.model_validate(proposal)
+    facts, prefs, history = facts_table.c, user_preferences_table.c, interaction_history_table.c
+    sources = {
+        "facts": (facts, facts.created_at, facts.fact_id, [facts.fact_text]),
+        "preferences": (prefs, prefs.last_updated, prefs.preference_id,
+                        [prefs.preference_key, prefs.preference_value]),
+        "history": (history, history.timestamp, history.interaction_id,
+                    [history.user_query, history.kaia_response, history.response_type]),
+    }
+    columns, timestamp, row_id, fields = sources[query.source]
+    filters = [columns.user_id == user_id]
+    if query.contains:
+        filters.append(or_(*(field.icontains(query.contains, autoescape=True) for field in fields)))
+    if query.since_days is not None:
+        filters.append(timestamp >= datetime.now(UTC) - timedelta(days=query.since_days))
+    label = query.source.capitalize()
+    with get_session() as session:
+        if query.operation == "count":
+            count = session.scalar(select(func.count()).where(*filters))
+            return f"{label}: {count}"
+        stmt = (select(timestamp, *(func.substr(field, 1, 500) for field in fields))
+                .where(*filters).order_by(timestamp.desc(), row_id.desc()).limit(query.limit))
+        rows = session.execute(stmt).all()
+    lines = [" | ".join(str(value) for value in row if value is not None) for row in rows]
+    return "\n".join(lines) if lines else f"No matching {query.source}."
+
+
 def initialize_db() -> bool:
-    """Initializes the PostgreSQL database and creates tables if they don't exist."""
+    """Publish a session factory only after PostgreSQL has accepted the connection."""
     global engine, Session
-    logging.info("Initializing PostgreSQL database")
     max_retries = 3
     for attempt in range(max_retries):
+        candidate = None
         try:
-            engine = create_engine(DB_PATH, pool_size=10, max_overflow=20, connect_args={"sslmode": "prefer"})
-            Session = sessionmaker(bind=engine)
-            metadata.create_all(engine)
-            logging.info(f"PostgreSQL database initialized successfully for {DB_PATH}")
-            return True
-        except OperationalError as e:
-            if attempt < max_retries - 1:
+            # str(URL) is for display and replaces the password with asterisks.
+            candidate = create_engine(DB_URL_OBJECT, pool_size=10, max_overflow=20,
+                                      connect_args={"sslmode": "prefer", "connect_timeout": 5},
+                                      hide_parameters=True)
+            metadata.create_all(candidate)
+            factory = sessionmaker(bind=candidate)
+        except (SQLAlchemyError, ImportError) as exc:
+            if candidate is not None:
+                candidate.dispose()
+            if isinstance(exc, OperationalError) and attempt < max_retries - 1:
                 wait_time = 2 ** attempt
-                logging.warning(f"Connection failed (attempt {attempt+1}/{max_retries}). Retrying in {wait_time}s...")
+                logging.warning("PostgreSQL connection failed, retrying in %ds", wait_time)
                 time.sleep(wait_time)
-            else:
-                logging.error(f"Could not connect to database after {max_retries} attempts: {e}")
-                return False
-        except SQLAlchemyError as e:
-            logging.error(f"Database initialization error: {e}")
+                continue
+            logging.error("Could not initialize PostgreSQL (%s)", type(exc).__name__)
             return False
+        engine, Session = candidate, factory
+        logging.info("PostgreSQL database initialized successfully")
+        return True
     return False
+
 
 @contextlib.contextmanager
 def get_session():
@@ -174,7 +218,7 @@ def handle_memory_storage(user_id: str, content: str) -> Tuple[bool, str]:
                 )
                 session.execute(on_conflict_stmt)
                 session.commit()
-                logging.info(f"Preference '{key}: {value}' stored for user '{user_id}'.")
+                logging.info("Preference saved")
                 return True, f"Okay, I'll remember that your preference for '{key}' is '{value}'."
 
             fact_text = content.strip()
@@ -183,7 +227,7 @@ def handle_memory_storage(user_id: str, content: str) -> Tuple[bool, str]:
 
             session.execute(facts_table.insert().values(user_id=user_id, fact_text=fact_text))
             session.commit()
-            logging.info(f"Fact '{fact_text}' stored for user '{user_id}'.")
+            logging.info("Fact saved")
             return True, f"Got it. I'll remember that: {fact_text}."
 
         except re.error as e:
@@ -375,9 +419,9 @@ def get_database_status() -> Dict:
         }
 
 def get_current_user() -> str:
-    """Retrieves the current system user's login name."""
+    """Scope memory to the invoking Linux user even outside a login session."""
+    uid = os.getuid()
     try:
-        return os.getlogin()
-    except (OSError, AttributeError):
-        # Fallback for environments where getlogin() might fail (e.g., cron jobs)
-        return os.environ.get('USER', 'default_user')
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"uid:{uid}"

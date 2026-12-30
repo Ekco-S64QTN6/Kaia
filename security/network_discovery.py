@@ -9,6 +9,7 @@ import threading
 from collections import OrderedDict
 from queue import Empty, Full, Queue
 from security import control_health
+from security.db import log_security_event
 import config
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ class PassiveDiscoveryEngine:
         self.asset_db_max_entries = ASSET_DB_MAX_ENTRIES
         self.asset_db_prune_interval = ASSET_DB_PRUNE_INTERVAL
         self._assets_since_prune = 0
+        self._new_device_reports = []
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -259,6 +261,9 @@ class PassiveDiscoveryEngine:
         # host, 2026-11-10 to 11-14). The interface is re-resolved on every
         # attempt, so a default route that moves to another interface is followed.
         problem = None  # last reported problem, so a long outage logs once
+        # A socket opens on an interface that is down and fails at its first read,
+        # so "opened" is not "recovered": only a read that did not fail is.
+        interrupted = None
         while not self.stop_event.is_set():
             if self.sock is None:
                 try:
@@ -278,28 +283,38 @@ class PassiveDiscoveryEngine:
                     control_health.heartbeat("discovery")
                     self.stop_event.wait(self.CAPTURE_RETRY_SECONDS)
                     continue
-                logger.info(f"Passive discovery capturing on interface: {ifname}")
-                control_health.report("discovery", "active", f"passive capture on {ifname}",
-                                      heartbeat_interval=5.0)
+                if interrupted is None:
+                    logger.info(f"Passive discovery capturing on interface: {ifname}")
+                    control_health.report("discovery", "active", f"passive capture on {ifname}",
+                                          heartbeat_interval=5.0)
                 problem = None
 
             control_health.heartbeat("discovery")
+            packet = None
             try:
                 packet, addr = self.sock.recvfrom(65535)
             except socket.timeout:
-                continue
+                pass
             except Exception as e:
                 if self.stop_event.is_set():
                     break
-                problem = str(e)
-                logger.error("Passive discovery capture interrupted: %s; reopening in %g s",
-                             e, self.CAPTURE_RETRY_SECONDS)
-                control_health.report("discovery", "degraded",
-                                      f"capture interrupted (retrying): {e}", heartbeat_interval=5.0)
+                if str(e) != interrupted:
+                    interrupted = str(e)
+                    logger.warning("Passive discovery capture interrupted: %s; reopening every %g s",
+                                   e, self.CAPTURE_RETRY_SECONDS)
+                    control_health.report("discovery", "degraded",
+                                          f"capture interrupted (retrying): {e}", heartbeat_interval=5.0)
                 self._close_capture_socket()
                 self.stop_event.wait(self.CAPTURE_RETRY_SECONDS)
                 continue
 
+            if interrupted is not None:
+                interrupted = None
+                logger.info(f"Passive discovery capturing again on interface: {ifname}")
+                control_health.report("discovery", "active", f"passive capture on {ifname}",
+                                      heartbeat_interval=5.0)
+            if packet is None:
+                continue
             if len(packet) < 14:
                 continue
 
@@ -669,7 +684,7 @@ class PassiveDiscoveryEngine:
                 (ip, mac),
             )
             row = cursor.fetchone()
-            is_new_asset = row is None
+            new_device = row is None and self._is_new_device(cursor, mac, now)
             if row:
                 db_hostname, first_seen = row
                 final_hostname = db_hostname if db_hostname != "Unknown" else hostname
@@ -700,7 +715,35 @@ class PassiveDiscoveryEngine:
                 pass
 
         if saved:
+            if new_device:
+                self._report_new_device(ip, mac, hostname, vendor, now)
             self._queue_enrichment(ip, mac)
+
+    # A network is learned for a day before a device on it can be news.
+    NEW_DEVICE_LEARNING_SECONDS = 86400
+    NEW_DEVICE_REPORTS_PER_HOUR = 20
+
+    def _is_new_device(self, cursor, mac: str, now: float) -> bool:
+        """A hardware address never seen before, on a network already learned."""
+        if cursor.execute("SELECT 1 FROM assets WHERE mac = ? LIMIT 1", (mac,)).fetchone():
+            return False        # a known device with a new IP address
+        first = cursor.execute("SELECT MIN(first_seen) FROM assets").fetchone()[0]
+        learned = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - self.NEW_DEVICE_LEARNING_SECONDS))
+        return bool(first) and first <= learned
+
+    def _report_new_device(self, ip: str, mac: str, hostname: str, vendor: str, now: float) -> None:
+        # Anyone on the network can invent addresses: bound what that may write.
+        self._new_device_reports = [t for t in self._new_device_reports if now - t < 3600]
+        if len(self._new_device_reports) >= self.NEW_DEVICE_REPORTS_PER_HOUR:
+            return
+        self._new_device_reports.append(now)
+        # Phones make up a new address per network (second-lowest bit of the first byte).
+        private = int(mac[:2], 16) & 2
+        about = [x for x in (hostname if hostname != "Unknown" else "", vendor if vendor != "unknown" else "",
+                             "made-up address, as phones use" if private else "") if x]
+        log_security_event(event_type="lan_device_first_seen", source="network_discovery", actor=ip,
+                           payload_hash=" ".join([mac] + ([f"({', '.join(about)})"] if about else []))[:300],
+                           disposition="observed", session_id="system_protection")
 
     def _enrich_shodan(self, ip: str, mac: str):
         from security import threat_intel

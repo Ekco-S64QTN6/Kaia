@@ -1,7 +1,7 @@
 """Behavioural baseline for executables: what has this host run before?
 
 An intruder's tooling is usually a binary this host has never executed, often
-from a writable location. The baseline learns every executed path for
+from a writable location. The baseline learns every path that really ran for
 LEARNING_SECONDS (silently), then reports:
 
 * ``exec_unusual_location`` (high): a first-seen executable under /tmp, /var/tmp,
@@ -11,7 +11,8 @@ LEARNING_SECONDS (silently), then reports:
 
 Each path is reported once and then joins the baseline. Reports are rate-capped
 so a burst cannot flood the event database. State persists in
-``$STATE_DIR/exec_baseline.json`` so a restart does not restart learning.
+``$STATE_DIR/exec_baseline.json`` so a restart does not restart learning. A
+change in what is observed raises ``STATE_VERSION``, and only that restarts it.
 Alert-only (axiom 5). Importable without ``core.config``.
 """
 
@@ -41,6 +42,8 @@ EVENT_UNUSUAL = "exec_unusual_location"
 # named temporary directories. Collapse random-looking components so a build
 # pattern is learned once instead of alerting on every build.
 _RANDOM_COMPONENT = re.compile(r"(?=.*\d)[A-Za-z0-9_.+-]{6,}|tmp[A-Za-z0-9_]{4,}|[A-Za-z0-9]{8,}")
+# Self-updating tools install each release as a file named after its version.
+_VERSION_NAME = re.compile(r"\d+(\.\d+)+")
 
 
 def baseline_key(path: str) -> str:
@@ -51,7 +54,8 @@ def baseline_key(path: str) -> str:
     # Keep the leading prefix (e.g. /home/<user>) and the final executable name.
     head = 3 if path.startswith(("/home/", "/run/user/")) else 2
     middle = ["*" if _RANDOM_COMPONENT.fullmatch(c) else c for c in parts[head:-1]]
-    return "/".join(parts[:head] + middle + parts[-1:])
+    name = "<version>" if _VERSION_NAME.fullmatch(parts[-1]) else parts[-1]
+    return "/".join(parts[:head] + middle + [name])
 
 
 def classify(path: str) -> str:
@@ -64,6 +68,9 @@ class ExecBaseline:
     """First-seen executables. Subclasses change what is remembered and how it is judged."""
 
     SOURCE = "exec_baseline"
+    # 2: only programs that started. Version 1 also learned every failed attempt,
+    # so its "known" paths include PATH candidates that never existed.
+    STATE_VERSION = 2
 
     def key(self, path: str) -> str:
         return baseline_key(path)
@@ -96,6 +103,9 @@ class ExecBaseline:
             fd = os.open(self.state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             with os.fdopen(fd, "r", encoding="utf-8") as f:
                 doc = json.loads(f.read(16 * 1024 * 1024))
+            if doc.get("version", 1) != self.STATE_VERSION:
+                logger.warning("%s was learned by an older probe; learning starts again", self.state_path)
+                return
             started = doc.get("started_at")
             known = doc.get("known")
             if isinstance(started, (int, float)) and not isinstance(started, bool) and isinstance(known, list):
@@ -113,7 +123,7 @@ class ExecBaseline:
         with self._lock:
             if not (self._dirty or force) or (not force and now - self._last_persist < PERSIST_INTERVAL):
                 return
-            doc = {"started_at": self.started_at, "known": sorted(self.known)}
+            doc = {"version": self.STATE_VERSION, "started_at": self.started_at, "known": sorted(self.known)}
             self._dirty, self._last_persist = False, now
         from security.control_health import write_snapshot  # atomic, no-follow, 0640
         try:
@@ -126,7 +136,7 @@ class ExecBaseline:
     def learning(self) -> bool:
         return self._clock() - self.started_at < self.learning_seconds
 
-    def observe(self, path: str, comm: str = "", pid: int = 0) -> Optional[str]:
+    def observe(self, path: str, comm: str = "", pid: int = 0, parent: str = "") -> Optional[str]:
         """Record one exec; returns the event type reported, if any."""
         if not path:
             return None
@@ -157,13 +167,14 @@ class ExecBaseline:
             self._dirty = True
             self._window = (start, count + 1)
             self.reported_today += 1
+        actor = f"{comm} (PID {pid}, started by {parent})" if parent else f"{comm} (PID {pid})"
         if event_type in (EVENT_UNUSUAL, EVENT_NET_SHELL):
-            logger.warning("First-seen %s: %s (%s, PID %d)", event_type, path, comm, pid)
+            logger.warning("First-seen %s: %s (%s)", event_type, path, actor)
         log = self._log_event
         if log is None:
             from security.db import log_security_event as log
         try:
-            log(event_type=event_type, source=self.SOURCE, actor=f"{comm} (PID {pid})"[:200],
+            log(event_type=event_type, source=self.SOURCE, actor=actor[:200],
                 payload_hash=path[:300], disposition="observed", session_id="system_protection")
         except Exception as e:
             logger.error("Could not record %s: %s", event_type, e)
@@ -195,26 +206,32 @@ SHELL_LIKE = re.compile(r"(ba|da|z|fi|k|c|tc)?sh|nc|ncat|netcat|socat|telnet|per
 
 
 class ConnBaseline(ExecBaseline):
-    """First-seen (process name, destination port) pairs for outbound TCP.
+    """First-seen (program, destination port) pairs for outbound TCP.
 
-    Observed as "comm|port|address": the address is reported but not learned,
-    so an API behind changing addresses does not alert on every rotation.
+    Observed as "program|port|address": the address is reported but not learned,
+    so an API behind changing addresses does not alert on every rotation. The
+    program is the name of the executed file, not the comm a thread gave itself.
+    Digits are collapsed in what is remembered ("python3.14" -> "python#.#"), so
+    an upgrade does not make every port of a program new again.
     """
 
     SOURCE = "conn_baseline"
-    NOUN = "process/port pairs"
+    NOUN = "program/port pairs"
+    # 2: real ports and program names. Version 1 read the destination before the
+    # kernel had filled it in, so all it ever learned was "<thread name>:0".
+    STATE_VERSION = 2
 
     @staticmethod
-    def describe(comm: str, address: str, port: int) -> str:
-        return f"{comm}|{int(port)}|{address}"
+    def describe(program: str, address: str, port: int) -> str:
+        return f"{program}|{int(port)}|{address}"
 
     def key(self, observed: str) -> str:
-        comm, port, _ = observed.split("|", 2)
-        return f"{comm}:{port}"
+        program, port, _ = observed.split("|", 2)
+        return f"{re.sub(r'[0-9]+', '#', program)}:{port}"
 
     def judge(self, observed: str) -> str:
-        comm = observed.split("|", 1)[0]
-        return EVENT_NET_SHELL if SHELL_LIKE.fullmatch(comm) else EVENT_NET_FIRST_SEEN
+        program = observed.split("|", 1)[0]
+        return EVENT_NET_SHELL if SHELL_LIKE.fullmatch(program) else EVENT_NET_FIRST_SEEN
 
 
 # --- file deletion rates -----------------------------------------------------
@@ -231,8 +248,10 @@ class DeletionRateBaseline:
 
     Learns each program's highest deletions-per-window for LEARNING_SECONDS,
     then reports ``mass_deletion`` (high) once per program per cooldown when a
-    window reaches max(DELETE_FLOOR, DELETE_FACTOR x learned peak). Counts come
-    from unlinkat syscall *attempts* (sys_enter), which is what a wiper issues.
+    window reaches max(DELETE_FLOOR, DELETE_FACTOR x learned peak). A reported
+    burst then becomes the program's peak, as every other baseline learns what it
+    has reported: a nightly rsync is news once, not every night. Counts come from
+    unlinkat syscall *attempts* (sys_enter), which is what a wiper issues.
     Alert-only.
     """
 
@@ -247,6 +266,7 @@ class DeletionRateBaseline:
         self.started_at = clock()
         self._windows = {}          # comm -> (window start, count)
         self._last_report = {}
+        self._reported_window = {}  # comm -> start of the window that was reported
         self._dirty = False
         self.reported = 0
         self._load()
@@ -283,6 +303,11 @@ class DeletionRateBaseline:
     def learning(self) -> bool:
         return self._clock() - self.started_at < self.learning_seconds
 
+    def _learn_peak(self, comm: str, count: int) -> None:
+        if count > self.peaks.get(comm, 0) and (comm in self.peaks or len(self.peaks) < MAX_KNOWN):
+            self.peaks[comm] = count
+            self._dirty = True
+
     def observe(self, comm: str, pid: int = 0, path: str = "") -> Optional[str]:
         now = self._clock()
         with self._lock:
@@ -296,9 +321,11 @@ class DeletionRateBaseline:
             learning = now - self.started_at < self.learning_seconds
             peak = self.peaks.get(comm, 0)
             if learning:
-                if count > peak and len(self.peaks) < MAX_KNOWN:
-                    self.peaks[comm] = count
-                    self._dirty = True
+                self._learn_peak(comm, count)
+                return None
+            if self._reported_window.get(comm) == start:
+                # The rest of a burst already reported: only its size is news.
+                self._learn_peak(comm, count)
                 return None
             threshold = max(DELETE_FLOOR, DELETE_FACTOR * peak)
             if count != threshold:          # report on crossing, not on every later deletion
@@ -306,6 +333,8 @@ class DeletionRateBaseline:
             if now - self._last_report.get(comm, -1e18) < DELETE_REPORT_COOLDOWN:
                 return None
             self._last_report[comm] = now
+            self._reported_window[comm] = start
+            self._learn_peak(comm, count)
             self.reported += 1
         detail = (f"{count} deletions in {int(DELETE_WINDOW)} s (learned peak {peak}); "
                   f"latest: {path[:150]}")

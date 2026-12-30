@@ -108,6 +108,28 @@ def test_ledger_write_does_not_follow_a_planted_symlink(gate, tmp_path):
     assert ok is False
 
 
+@pytest.mark.parametrize("kind", ["fifo", "hardlink"])
+def test_invalid_ledger_type_denied_before_execution(gate, monkeypatch, tmp_path, kind):
+    target = tmp_path / "private"
+    target.write_bytes(b"original")
+    if kind == "hardlink":
+        os.link(target, config.AUDIT_LOG_PATH)
+    else:
+        os.mkfifo(config.AUDIT_LOG_PATH)
+    real_open = os.open
+
+    def checked_open(path, flags, *args, **kwargs):
+        if path == config.AUDIT_LOG_PATH:
+            assert flags & os.O_NONBLOCK
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    monkeypatch.setattr(HostExecutor, "execute_mitigation", lambda *a: pytest.fail("executed unaudited"))
+    assert gate.evaluate_and_execute(_block())["status"] == "denied"
+    assert ("audit_ledger", "failed") in gate.health
+    assert target.read_bytes() == b"original"
+
+
 def test_the_failure_log_never_contains_the_token(gate, tmp_path, caplog):
     _break_ledger(config.AUDIT_LOG_PATH)
     payload = _block()
@@ -122,3 +144,91 @@ def test_successful_audit_still_appends(gate):
     assert gate._log_audit({"action": "diagnostics", "session_id": "t"}, "approved") is True
     (line,) = open(config.AUDIT_LOG_PATH).read().splitlines()
     assert json.loads(line)["result"] == "approved"
+
+
+def test_audit_health_recovers_after_failed_preflight(gate, monkeypatch):
+    monkeypatch.setattr(HostExecutor, "execute_mitigation", lambda *a: (True, "", ""))
+    assert gate.evaluate_and_execute(_block())["status"] == "success"
+    os.unlink(config.AUDIT_LOG_PATH)
+    _break_ledger(config.AUDIT_LOG_PATH)
+    assert gate.evaluate_and_execute(_block())["status"] == "denied"
+    os.rmdir(config.AUDIT_LOG_PATH)
+    assert gate.evaluate_and_execute(_block())["status"] == "success"
+    assert gate.health[-1] == ("audit_ledger", "active")
+
+
+def test_next_approval_is_separate_after_an_interrupted_append(gate, monkeypatch):
+    from scripts.kaia_restore_blocks import collect_blocks
+    with open(config.AUDIT_LOG_PATH, "wb") as ledger:
+        ledger.write(b'{"request":')
+    monkeypatch.setattr(HostExecutor, "execute_mitigation", lambda *a: (True, "", ""))
+    assert gate.evaluate_and_execute(_block())["status"] == "success"
+    assert [r["target_ip"] for r in collect_blocks(config.AUDIT_LOG_PATH)] == ["203.0.113.9"]
+
+
+def test_large_firewall_records_still_replay(gate, monkeypatch):
+    from scripts.kaia_restore_blocks import collect_blocks, MAX_LEDGER_LINE_BYTES
+    for action, method in (("block_ip", "execute_mitigation"), ("unblock_ip", "execute_unmitigation")):
+        monkeypatch.setattr(HostExecutor, method, lambda *a: (True, "", ""))
+        payload = dict(_block(), action=action, justification="π" * MAX_LEDGER_LINE_BYTES,
+                       session_id="x" * MAX_LEDGER_LINE_BYTES)
+        payload["capability_token"] = pg.generate_capability_token(action, payload["target_ip"])
+        assert gate.evaluate_and_execute(payload)["status"] == "success"
+        assert bool(collect_blocks(config.AUDIT_LOG_PATH)) == (action == "block_ip")
+    with open(config.AUDIT_LOG_PATH, "rb") as ledger:
+        rows = ledger.readlines()
+    assert len(rows) == 2 and all(len(row) <= MAX_LEDGER_LINE_BYTES for row in rows)
+    for row in rows:
+        metadata = json.loads(json.loads(row)["capability_token_metadata"])
+        assert {"fingerprint", "target", "issued_at", "expires"} <= metadata.keys()
+
+
+def test_firewall_change_and_approval_have_the_same_order(gate, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from scripts.kaia_restore_blocks import collect_blocks
+
+    applied = threading.Event()
+    release = threading.Event()
+    removing = threading.Event()
+    original = gate._log_audit
+
+    def pause_first(req, *args, **kwargs):
+        if req.action == "block_ip":
+            applied.set()
+            assert release.wait(5)
+        return original(req, *args, **kwargs)
+
+    def unblock(*args):
+        removing.set()
+        return True, "", ""
+
+    monkeypatch.setattr(gate, "_log_audit", pause_first)
+    monkeypatch.setattr(HostExecutor, "execute_mitigation", lambda *a: (True, "", ""))
+    monkeypatch.setattr(HostExecutor, "execute_unmitigation", unblock)
+    undo = dict(_block(), action="unblock_ip",
+                capability_token=pg.generate_capability_token("unblock_ip", "203.0.113.9"))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(gate.evaluate_and_execute, _block())
+        assert applied.wait(5)
+        second = pool.submit(gate.evaluate_and_execute, undo)
+        try:
+            assert not removing.wait(0.2), "unblock overtook the pending block audit"
+        finally:
+            release.set()
+        assert first.result(timeout=5)["status"] == second.result(timeout=5)["status"] == "success"
+    assert removing.is_set()
+    assert collect_blocks(config.AUDIT_LOG_PATH) == []
+
+
+def test_validation_denial_is_audited_without_echoing_input(gate, caplog):
+    request = _block()
+    request.pop("justification")
+    result = gate.evaluate_and_execute(request)
+    assert result["status"] == "denied"
+    with open(config.AUDIT_LOG_PATH) as f:
+        line = f.read()
+    assert json.loads(line)["result"] == "denied"
+    assert "justification" in result["message"]
+    signature = json.loads(request["capability_token"])["signature"]
+    assert signature not in (line + result["message"] + caplog.text)

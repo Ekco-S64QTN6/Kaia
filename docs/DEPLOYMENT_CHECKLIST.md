@@ -175,6 +175,16 @@ On the owner's host expect `DEGRADED` with exit 1: `fim` (no `CAP_SYS_ADMIN`, st
 `honeypot` (4 of 5 files). Any `failed` or `stale` line is a control that is not running;
 `ebpf: failed` means no probe, honeypot watching included, is loaded.
 
+Blocking, notifications and tripwires:
+
+```bash
+sudo /opt/kaia/scripts/kaia_drill.py; echo "exit $?"      # six lines, all ok
+systemctl --user is-active kaia-notify.service
+python3 -I /opt/kaia/scripts/kaia_notify.py --test        # a notification appears
+```
+
+With `KAIA_LAN_SENSORS` set, the `lan_sensors` control is `active` and names every tripwire.
+
 Installed-content attestation, on demand (the gate's first pass runs 10 minutes after start):
 
 ```bash
@@ -210,6 +220,10 @@ Use a documentation address such as 203.0.113.42 (TEST-NET-3; not routable):
 6. Issue through the HUD: unblock 203.0.113.42
 7. Verify the exact rule is absent and the ledger has an approved unblock_ip record.
 
+Also apply `block 203.0.113.42 tcp/443` twice and `block 203.0.113.42 udp/53` once.
+Check for one rule per scope. After `unblock 203.0.113.42 tcp/443`, verify only UDP
+remains for that address. Remove it with `unblock 203.0.113.42 udp/53`.
+
 Do not use "nft delete table inet kaia_block" as cleanup for this test. Deleting the
 table manually does not record the intended removal, so boot replay may correctly
 re-create the still-active ledger block.
@@ -234,10 +248,11 @@ After the live-fire steps above, test both states. Use two separate reboot cycle
 - Confirm the rule remains absent; the later approved unblock tombstone must prevent replay from resurrecting the older block.
 - Inspect the audit ledger and restore-service log if the rule returns.
 
-These are target-host acceptance tests. CI verifies ledger folding and command construction,
-not kernel/firewall-manager integration. The replay parser caps active memory to the newest
-configured rules and reads one record at a time with a 16 KiB maximum; it does not yet
-compact or impose a total-size limit on the append-only ledger.
+The automated lifecycle test uses temporary history and three disposable network
+namespaces where the kernel permits it. The deployed systemd units, UFW integration
+and reboot still require the checks above. Replay reads at most 16 KiB per record
+and restores the newest configured number of active rules. Follow the
+[rotation procedure](OPERATIONS.md#state-and-the-audit-ledger) to manage disk usage.
 
 ## If something goes wrong
 

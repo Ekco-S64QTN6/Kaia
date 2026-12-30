@@ -47,6 +47,45 @@ def _decode_proc_ip(hex_addr: str) -> str:
     return ip[7:] if ip.startswith("::ffff:") and "." in ip else ip
 
 
+def can_see_peers(proc_root: str = "/proc") -> bool:
+    """May this process read another user's fd table (CAP_SYS_PTRACE)?
+
+    Without it no decoy reader can be tied to an address, so nothing is blocked
+    automatically. The installed unit does not hold the capability.
+    """
+    try:
+        os.readlink(os.path.join(proc_root, "1", "fd", "0"))
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return True   # readable, there is just no such descriptor
+
+
+def _user_name(uid) -> str:
+    import pwd
+    try:
+        return pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, TypeError, ValueError):
+        return f"uid {uid}"
+
+
+def describe_hit(hit: dict) -> tuple:
+    """(actor, detail) of a decoy hit: who read which file, started by what.
+
+    The file comes first in the detail: the feed cuts long lines at the end.
+    """
+    who = f", user {_user_name(hit['uid'])}" if hit.get("uid") is not None else ""
+    actor = f"{hit['comm']} (PID {hit['pid']}{who})"
+    detail = str(hit["filename"])
+    parents = [str(p) for p in hit.get("parents") or ()]
+    if parents:
+        detail += "; started by " + " < ".join(parents)
+    if hit.get("peer"):
+        detail += f"; last connected to {hit['peer']}"
+    return actor[:200], detail[:300]
+
+
 def _parent_pid(pid: int, proc_root: str = "/proc") -> int:
     try:
         with open(os.path.join(proc_root, str(pid), "stat")) as f:
@@ -363,6 +402,8 @@ class HoneypotCoordinator:
             degraded = degraded or inode_count < len(watched)
         if missing > 0:
             parts.append(f"{missing} could not be prepared (see the journal)")
+        if not can_see_peers():
+            parts.append("alert only: this unit cannot tie a reader to an address, so reads block nobody")
         control_health.report("honeypot", "degraded" if degraded else "active",
                               "; ".join(parts), heartbeat_interval=5.0)
 
@@ -479,14 +520,14 @@ class HoneypotCoordinator:
             for hit in hits:
                 path = hit["filename"]
                 pid = hit["pid"]
-                comm = hit["comm"]
-                
-                logger.critical(f"HONEYPOT FILE ACCESS DETECTED: {path} accessed by {comm} (PID {pid})")
+                actor, detail = describe_hit(hit)
+                logger.critical("HONEYPOT FILE ACCESS DETECTED: %s read %s", actor, detail)
                 
                 # Derive source IP
                 src_ip = get_remote_ip_for_pid(pid)
                 
-                # Log critical event
+                # The read has happened: nothing here stops it. A block, if one
+                # follows, is its own event with its own outcome.
                 try:
                     log_security_event(
                         event_type=(
@@ -495,9 +536,9 @@ class HoneypotCoordinator:
                             else "honeypot_file_access"
                         ),
                         source="honeypot_coordinator",
-                        actor=f"{comm} (PID {pid})",
-                        payload_hash=self.decoy_hashes.get(path, ""),
-                        disposition="blocked",
+                        actor=actor,
+                        payload_hash=detail,
+                        disposition="observed",
                         session_id="system_protection"
                     )
                 except Exception as e:
@@ -564,9 +605,9 @@ class HoneypotCoordinator:
             log_security_event(
                 event_type="honeypot_port_trigger",
                 source="honeypot_coordinator",
-                actor=f"Port {port}",
-                payload_hash=hashlib.sha256(f"{src_ip}:{port}".encode()).hexdigest()[:32],
-                disposition="blocked",
+                actor=src_ip,
+                payload_hash=f"connected to decoy port {port}",
+                disposition="observed",
                 session_id="system_protection"
             )
         except Exception as e:
