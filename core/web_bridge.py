@@ -269,8 +269,10 @@ class SentinelStateTracker:
         now = time.time() if now is None else now
         sec = snap.system_security
         rejected = int(sec.get("tokens_rejected", 0) or 0)
-        alerts = int(snap.containment.get("sentinel_alerts", 0) or 0)
+        alerts = snap.containment.get("sentinel_alerts", 0)
         with self._lock:
+            if alerts is None:      # unreadable just now: neither a fall nor, later, a rise
+                alerts = self._last_alerts
             if self._last_rejected is not None and rejected > self._last_rejected:
                 self._rejections.append((now, rejected - self._last_rejected))
                 self._last_alert_at = now
@@ -479,7 +481,9 @@ def serialize_snapshot(
         except Exception:
             pass
 
-    if proc_sampler:
+    if proc_sampler and not ebpf_live:
+        # A stand-in for the exec probe. Beside live probes it only repeated each
+        # new process, and the copies pushed older events out of the list.
         try:
             sampled = proc_sampler.sample()
             waterfall_events.extend(dict(ev, source="sampler") for ev in sampled)

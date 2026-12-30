@@ -45,7 +45,7 @@ class _Table:
 
 
 def _hit(engine, pid, filename=b"", flags=0):
-    ev = SimpleNamespace(pid=pid, comm=b"agent", filename=filename, flags=flags)
+    ev = SimpleNamespace(pid=pid, comm=b"agent", filename=filename, flags=flags, uid=1000, ppid=0, pcomm=b"")
     engine.bpf = {"honeypot_events": _Table(ev)}
     engine._handle_honeypot_event(0, b"", 0)
 

@@ -74,14 +74,19 @@ def lockdown_state_from_ruleset(success: bool, ruleset: str) -> str:
 
 
 def kaia_block_rule_count(ruleset: str) -> int:
-    """Drop rules inside `table inet kaia_block`."""
+    """Blocks in `table inet kaia_block`.
+
+    An address blocked both ways has an inbound and an outbound rule; the
+    outbound one (``daddr``) is the same block and is not counted again.
+    """
     count, depth, inside = 0, 0, False
     for line in (ruleset or "").splitlines():
         if not inside and KAIA_BLOCK_TABLE_RE.match(line):
             inside, depth = True, 0
         if inside:
             depth += line.count("{") - line.count("}")
-            if re.search(r"\b(drop|reject)\b", line) and "policy" not in line:
+            if (re.search(r"\b(drop|reject)\b", line) and "policy" not in line
+                    and not re.search(r"\bdaddr\b", line)):
                 count += 1
             if depth <= 0 and "}" in line:
                 inside = False

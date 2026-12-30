@@ -181,19 +181,28 @@ class HostExecutor:
         return HostExecutor._run_cmd(cmd)
 
     @staticmethod
-    def _drop_expression(address, protocol: str, port: int | None) -> list[str]:
+    def _block_rules(address, protocol: str, port: int | None) -> list[tuple[str, list[str]]]:
+        """(chain, rule) pairs that make up one block.
+
+        Blocking an address cuts it off both ways. With the inbound rule alone
+        nothing it sent arrived, but a program here could go on sending to it,
+        which is all that stealing data takes. A block for one port is about a
+        service of this host, so it stays inbound.
+        """
         family = "ip6" if address.version == 6 else "ip"
-        expression = [family, "saddr", address.compressed]
         if port is not None:
-            expression.extend([protocol, "dport", str(port)])
-        return [*expression, "drop"]
+            return [(config.NFT_BLOCK_CHAIN,
+                     [family, "saddr", address.compressed, protocol, "dport", str(port), "drop"])]
+        return [(config.NFT_BLOCK_CHAIN, [family, "saddr", address.compressed, "drop"]),
+                (config.NFT_BLOCK_OUTPUT_CHAIN, [family, "daddr", address.compressed, "drop"])]
 
     @staticmethod
-    def _matching_rule_handle(sudo: list, expected: list[str], *, allow_missing: bool) -> tuple[str | None, str]:
+    def _matching_rule_handle(sudo: list, chain: str, expected: list[str], *,
+                              allow_missing: bool) -> tuple[str | None, str]:
         """Find an exact Kaia rule. Inspection failure is distinct from absence."""
         ok, stdout, stderr = HostExecutor._run_cmd(sudo + [
             SYSTEM_BINARIES["nft"], "-a", "-n", "list", "chain", "inet",
-            config.NFT_BLOCK_TABLE, config.NFT_BLOCK_CHAIN,
+            config.NFT_BLOCK_TABLE, chain,
         ])
         if not ok:
             error = stderr or stdout
@@ -224,7 +233,7 @@ class HostExecutor:
 
     @staticmethod
     def execute_mitigation(target_ip: str, protocol: str, port: int = None) -> tuple:
-        """Adds an nftables drop rule for the IP."""
+        """Drop traffic from the IP and, unless one port is named, to it."""
         try:
             address = parse_rule_address(target_ip)
             validate_rule_scope(protocol, port)
@@ -238,7 +247,6 @@ class HostExecutor:
             return False, "", f"Refusing to block {target_ip}: {protected}"
 
         table = config.NFT_BLOCK_TABLE
-        chain = config.NFT_BLOCK_CHAIN
         prio = config.NFT_BLOCK_PRIORITY
         sudo = [] if os.geteuid() == 0 else [SYSTEM_BINARIES["sudo"]]
 
@@ -262,23 +270,26 @@ class HostExecutor:
         if not ok:
             return False, "", f"Failed to ensure nftables table '{table}': {err}"
 
-        ensure_chain = sudo + [
-            SYSTEM_BINARIES["nft"], "add", "chain", "inet", table, chain,
-            f"{{ type filter hook input priority {prio}; policy accept; }}",
-        ]
-        ok, _, err = HostExecutor._run_cmd(ensure_chain)
-        if not ok:
-            return False, "", f"Failed to create nftables chain '{chain}': {err}"
-
-        expression = HostExecutor._drop_expression(address, protocol, port)
-        handle, error = HostExecutor._matching_rule_handle(sudo, expression, allow_missing=False)
-        if error:
-            return False, "", error
-        if handle is not None:
+        missing = []
+        for chain, expression in HostExecutor._block_rules(address, protocol, port):
+            hook = "output" if chain == config.NFT_BLOCK_OUTPUT_CHAIN else "input"
+            ensure_chain = sudo + [
+                SYSTEM_BINARIES["nft"], "add", "chain", "inet", table, chain,
+                f"{{ type filter hook {hook} priority {prio}; policy accept; }}",
+            ]
+            ok, _, err = HostExecutor._run_cmd(ensure_chain)
+            if not ok:
+                return False, "", f"Failed to create nftables chain '{chain}': {err}"
+            handle, error = HostExecutor._matching_rule_handle(sudo, chain, expression, allow_missing=False)
+            if error:
+                return False, "", error
+            if handle is None:
+                missing += [";"] if missing else []
+                missing += ["add", "rule", "inet", table, chain, *expression]
+        if not missing:
             return True, "Matching Kaia firewall rule already exists.", ""
-        return HostExecutor._run_cmd(sudo + [
-            SYSTEM_BINARIES["nft"], "add", "rule", "inet", table, chain, *expression,
-        ])
+        # One nft command is one transaction: both directions or neither.
+        return HostExecutor._run_cmd(sudo + [SYSTEM_BINARIES["nft"], *missing])
 
     @staticmethod
     def execute_unmitigation(target_ip: str, protocol: str = "all", port: int = None) -> tuple:
@@ -293,35 +304,31 @@ class HostExecutor:
             validate_rule_scope(protocol, port)
         except ValueError as exc:
             return False, "", str(exc)
-        expected = HostExecutor._drop_expression(address, protocol, port)
         table = config.NFT_BLOCK_TABLE
-        chain = config.NFT_BLOCK_CHAIN
         sudo = [] if os.geteuid() == 0 else [SYSTEM_BINARIES["sudo"]]
         nft = SYSTEM_BINARIES["nft"]
         removed = 0
 
-        # Re-read after each deletion so stale handles or concurrent changes do
-        # not cause a different rule to be deleted accidentally.
-        while True:
-            match_handle, error = HostExecutor._matching_rule_handle(sudo, expected, allow_missing=True)
-            if error:
-                return False, "", error
-            if match_handle is None:
-                message = (
-                    f"Removed {removed} matching Kaia firewall rule(s)."
-                    if removed else "No matching Kaia firewall rule existed."
+        for chain, expected in HostExecutor._block_rules(address, protocol, port):
+            # Re-read after each deletion so stale handles or concurrent changes do
+            # not cause a different rule to be deleted accidentally.
+            while True:
+                match_handle, error = HostExecutor._matching_rule_handle(sudo, chain, expected, allow_missing=True)
+                if error:
+                    return False, "", error
+                if match_handle is None:
+                    break
+                if removed >= 128:
+                    return False, "", "Refusing to continue: more than 128 duplicate matching firewall rules found."
+                ok, _, stderr = HostExecutor._run_cmd(
+                    sudo + [nft, "delete", "rule", "inet", table, chain, "handle", match_handle]
                 )
-                return True, message, ""
+                if not ok:
+                    return False, "", f"Failed to delete matching firewall handle {match_handle}: {stderr}"
+                removed += 1
 
-            if removed >= 128:
-                return False, "", "Refusing to continue: more than 128 duplicate matching firewall rules found."
-            ok, _, stderr = HostExecutor._run_cmd(
-                sudo + [nft, "delete", "rule", "inet", table, chain, "handle", match_handle]
-            )
-            if not ok:
-                return False, "", f"Failed to delete matching firewall handle {match_handle}: {stderr}"
-
-            removed += 1
+        return True, (f"Removed {removed} matching Kaia firewall rule(s)."
+                      if removed else "No matching Kaia firewall rule existed."), ""
 
     @staticmethod
     def execute_service_control(service_name: str) -> tuple:

@@ -40,12 +40,13 @@ shell.
 | Area | |
 |:--|:--|
 | **Policy Gate** | Typed schemas, short-lived HMAC-signed capability tokens scoped to a target, with timezone-aware issue/expiry timestamps, a 3,600-second maximum lifetime and durable single-use replay protection, a permission lattice, Unix-socket IPC, an append-only audit ledger, exact registered executable-path allowlisting for NUL-free argv execution and symlink-resistant atomic workspace writes |
-| **Firewall** | Block and unblock through the gate; unblock removes only Kaia's exact nftables handles; boot replay folds the ledger so a removal stays removed |
+| **Firewall** | Block and unblock through the gate, in both directions; a drill that proves it on the installed host; unblock removes only Kaia's exact nftables handles; boot replay folds the ledger so a removal stays removed |
 | **Integrity** | A trusted, operator-recorded baseline loaded without following symlinks; regular single-link file checks and root-owned private permissions in system mode; tamper detection with alert latching and a lockdown circuit breaker |
-| **Telemetry** | eBPF (execve, openat2, connect/retransmit, gains of root at `commit_creds`, unlinkat attempts) and fanotify file monitoring with same-descriptor YARA scanning |
+| **Telemetry** | eBPF (program starts, openat2, TCP connect/retransmit over IPv4 and IPv6, gains of root at `commit_creds`, unlinkat attempts) and fanotify file monitoring with same-descriptor YARA scanning |
 | **Discovery and intel** | Passive ARP, mDNS, LLMNR, SSDP and NBNS/NBSTAT response records from the wire; InternetDB enrichment; pacman transaction monitoring |
 | **Supply chain and secrets** | pacman transactions recorded; setuid binaries, PAM, the loader and the executor's binaries attested against pacman's records every 6 h; unowned setuid files found; Kaia's own state, logs and tree scanned for the signing secret and common credentials |
-| **Decoys** | Non-destructive filesystem honeypots that only ever remove what they created |
+| **Decoys** | Non-destructive filesystem honeypots that only ever remove what they created, canary files, and a [network tripwire](docs/LAN_SENSOR.md) for a spare computer such as a Raspberry Pi |
+| **Notifications** | Critical events, failed controls and a daily all-quiet line on the owner's desktop, from an unprivileged program without network access |
 | **Control health** | Every control reports active / degraded / off / failed with heartbeats; the gate publishes it, the HUD shows it, and an unprivileged timer outside the gate flags a hung gate, a dead control or a failed boot unit |
 | **Operator HUD** | A loopback web HUD — telemetry waterfall, discovery radar, token widget, the Kaia codec avatar and a command console — behind a strict self-hosted CSP and Host/Origin checks; and a curses dashboard |
 
@@ -136,6 +137,7 @@ systemd and privileged recovery still need target-host checks.
 | [Architecture specification](docs/master_plan.md) | Invariants, component design, and the implementation status in §10.5 |
 | [Roadmap](docs/ROADMAP.md) | What is left, host verification first |
 | [Operations](docs/OPERATIONS.md) | Deployment, privileges, capability-token trust and rotation, the ledger, block persistence, lockdown recovery and the baseline |
+| [Network tripwire](docs/LAN_SENSOR.md) | A decoy on a spare computer: setup, what it reports, and why it is safe to leave exposed |
 | [Deployment checklist](docs/DEPLOYMENT_CHECKLIST.md) | Step-by-step acceptance tests for a deployed host |
 | [Security review process](docs/security_review_process.md) | What a security change needs before it merges |
 | [Documentation map](docs/README.md) | Which document is authoritative for what |
@@ -145,6 +147,7 @@ systemd and privileged recovery still need target-host checks.
 ```text
 core/        configuration, CLI orchestration, the web bridge and HUD (core/web/static/)
 security/    Policy Gate, host executor, tamper detection, eBPF, FIM, threat intel, supply chain
+sensor/      the network tripwire that runs on a spare computer
 scripts/     install, baseline, lockdown and recovery, maintenance
 tests/       security, IPC, dashboard and regression tests
 docs/        specification, roadmap, operations, checklists, design references

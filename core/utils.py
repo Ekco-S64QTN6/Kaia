@@ -1,10 +1,8 @@
 import functools
 import logging
-import sqlite3
-from contextlib import closing
-from pathlib import Path
 import requests
 import config
+from security.readonly_db import read_only_db  # noqa: F401  (used by the dashboards)
 from time import monotonic
 from typing import Optional, Tuple, Union
 
@@ -55,12 +53,6 @@ def check_ollama_model_availability(model_name: str, fallback_model: Optional[st
         error = f"Ollama model {model_name} is unavailable."
     logger.error(error)
     return "", error
-
-
-def read_only_db(path):
-    """Close on every exit path and never create a missing dashboard database."""
-    uri = Path(path).absolute().as_uri() + "?mode=ro"
-    return closing(sqlite3.connect(uri, uri=True, timeout=1.0))
 
 
 def send_to_policy_gate(payload: dict) -> dict:

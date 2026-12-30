@@ -66,8 +66,9 @@ def test_recent_blocks_are_limited_to_five_distinct_approved_targets(tmp_path):
         ] + [("first", "12:31", "block_ip", "approved")] * 1000 + [
             ("x", "12:34", "unblock_ip", "approved"), ("y", "12:35", "block_ip", "denied")
         ])
-        assert _recent_block_ips(conn, "10:00") == ["first", "9", "8", "7", "6"]
-        assert _recent_block_ips(conn, "12:00") == ["first"]
+        assert _recent_block_ips(conn, "10:00") == [
+            ("first", "12:31"), ("9", "10:09"), ("8", "10:08"), ("7", "10:07"), ("6", "10:06")]
+        assert _recent_block_ips(conn, "12:00") == [("first", "12:31")]
 
 
 def test_dashboard_db_reader_never_creates_or_writes_history(tmp_path):

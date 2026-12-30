@@ -141,6 +141,9 @@ elif [ -n "$snapshot_tmp" ] && nft list ruleset > "$snapshot_tmp" 2>/dev/null &&
         fi
         if [ -n "$history_tmp" ]; then rm -f -- "$history_tmp"; fi
     fi
+    # Nothing ever removed these. The names sort by time: keep the newest ten.
+    find "$STATE_DIR" -maxdepth 1 -type f -name 'pre-lockdown-[0-9]*.nft' -print0 2>/dev/null |
+        sort -z | head -z -n -10 | xargs -0 -r rm -f --
 
     if mv -f -- "$snapshot_tmp" "$SNAPSHOT"; then
         snapshot_tmp=""

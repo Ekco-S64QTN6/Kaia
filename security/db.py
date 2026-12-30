@@ -60,6 +60,31 @@ def initialize_db():
     _report_db_health(True, "initialized")
 
 
+_held_open = None
+
+
+def hold_open() -> None:
+    """Keep one idle connection for as long as the gate runs.
+
+    Every event is written over a connection of its own. When the last one
+    closes SQLite removes the -wal and -shm files, and a reader who may not
+    create them again (the dashboard and the notifier, run by the owner) cannot
+    open the database at all: it looked empty instead.
+    """
+    global _held_open
+    release()
+    _held_open = sqlite3.connect(config.SECURITY_DB_PATH, check_same_thread=False)
+    _held_open.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+
+
+def release() -> None:
+    """Let the last writer fold the WAL into the database."""
+    global _held_open
+    if _held_open is not None:
+        _held_open.close()
+        _held_open = None
+
+
 def consume_capability_token(signature: str, expires_at: datetime) -> tuple[bool, str | None]:
     """Atomically mark a signed token as used until its expiry.
 

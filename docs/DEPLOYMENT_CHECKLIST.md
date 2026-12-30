@@ -175,6 +175,16 @@ On the owner's host expect `DEGRADED` with exit 1: `fim` (no `CAP_SYS_ADMIN`, st
 `honeypot` (4 of 5 files). Any `failed` or `stale` line is a control that is not running;
 `ebpf: failed` means no probe, honeypot watching included, is loaded.
 
+Blocking, notifications and tripwires:
+
+```bash
+sudo /opt/kaia/scripts/kaia_drill.py; echo "exit $?"      # six lines, all ok
+systemctl --user is-active kaia-notify.service
+python3 -I /opt/kaia/scripts/kaia_notify.py --test        # a notification appears
+```
+
+With `KAIA_LAN_SENSORS` set, the `lan_sensors` control is `active` and names every tripwire.
+
 Installed-content attestation, on demand (the gate's first pass runs 10 minutes after start):
 
 ```bash

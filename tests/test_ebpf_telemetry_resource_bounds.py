@@ -21,6 +21,7 @@ def _honeypot_event(number):
         pid=1000 + number,
         comm=b"attacker",
         filename=f"/tmp/kaia-decoy-{number}.txt".encode(),
+        uid=1000, ppid=0, pcomm=b"",
     )
 
 

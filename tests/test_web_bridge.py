@@ -241,6 +241,13 @@ class TestSentinelPosture:
         assert later["alerting"] is False
         assert later["rejections_10m"] == 2   # still inside the 10-minute window
 
+    def test_an_unreadable_count_is_neither_a_fall_nor_a_rise(self):
+        from core.web_bridge import SentinelStateTracker
+        tracker = SentinelStateTracker()
+        for now, alerts in enumerate((None, 3, None, 3)):
+            assert tracker.observe(self._snap(alerts=alerts), now=1000.0 + now)["alerting"] is False
+        assert tracker.observe(self._snap(alerts=4), now=1005.0)["alerting"] is True
+
     def test_new_denied_log_line_alerts_and_approved_evaluates(self):
         from core.web_bridge import SentinelStateTracker
         tracker = SentinelStateTracker()

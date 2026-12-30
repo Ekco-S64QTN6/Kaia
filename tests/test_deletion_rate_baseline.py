@@ -56,8 +56,25 @@ def test_cooldown_and_windows(tmp_path):
     _burst(b, "evil", bb.DELETE_FLOOR)        # new window, still in cooldown
     assert len(events) == 1
     clock.t += bb.DELETE_REPORT_COOLDOWN
-    _burst(b, "evil", bb.DELETE_FLOOR)
+    _burst(b, "evil", bb.DELETE_FACTOR * bb.DELETE_FLOOR)
     assert len(events) == 2
+
+
+def test_a_reported_burst_is_learned_whole_and_a_bigger_one_is_still_news(tmp_path):
+    """The same nightly rsync was reported as a wiper every night."""
+    events, clock = [], Clock()
+    b = _b(tmp_path, events, clock)
+    clock.t += 101
+    _burst(b, "rsync", 2500)
+    assert len(events) == 1 and b.peaks["rsync"] == 2500      # all of it, not the alert threshold
+    clock.t += 86400
+    _burst(b, "rsync", 3000)
+    assert len(events) == 1
+    clock.t += 86400
+    _burst(b, "rsync", 25_000)
+    assert len(events) == 2 and "learned peak 2500" in events[1]["payload_hash"]
+    b.persist()
+    assert _b(tmp_path, events, clock).peaks == {"rsync": 25_000}
 
 
 def test_peaks_persist_and_learning_does_not_restart(tmp_path):
@@ -71,7 +88,6 @@ def test_peaks_persist_and_learning_does_not_restart(tmp_path):
     assert (tmp_path / bb.DELETE_FILE_NAME).stat().st_mode & 0o777 == 0o640
 
 
-def test_engine_and_gate_wiring():
+def test_gate_wiring():
     from pathlib import Path
-    assert 'rates.observe(record["comm"], record["pid"], record["filename"])' in Path("security/ebpf_telemetry.py").read_text()
     assert "ebpf.delete_baseline = DeletionRateBaseline(" in Path("security/policy_gate.py").read_text()

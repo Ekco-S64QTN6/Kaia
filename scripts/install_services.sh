@@ -127,6 +127,16 @@ if [[ ! "$secret_val" =~ ^[A-Fa-f0-9]{64}$ ]]; then
     exit 1
 fi
 
+# Tripwires on the local network (docs/LAN_SENSOR.md): "name=address:port, ...".
+# The value goes into an EnvironmentFile, so only its own characters are allowed.
+sensors_val="$(grep -E '^(export )?KAIA_LAN_SENSORS=' "$KAIA_PROJECT_DIR/.env" | head -n1 | sed 's/^export //')" || true
+sensors_val="${sensors_val#KAIA_LAN_SENSORS=}"
+sensors_val="$(printf '%s' "$sensors_val" | tr -d "\"' ")"
+if [ -n "$sensors_val" ] && [[ ! "$sensors_val" =~ ^[a-z0-9-]+=[0-9.]+:[0-9]+(,[a-z0-9-]+=[0-9.]+:[0-9]+)*$ ]]; then
+    echo "ERROR: KAIA_LAN_SENSORS in .env must look like name=10.9.0.11:7117,other=10.9.0.12:7117" >&2
+    exit 1
+fi
+
 # Root runs the deployed code. Reject unexpected links before any recursive
 # ownership normalization. The tracked dashboard link is permitted only as its
 # exact relative target and only when it resolves inside the tree being checked.
@@ -322,6 +332,13 @@ for UNIT in kaia-policy-gate.service kaia-lockdown.service kaia-restore-blocks.s
     chmod 644 "$DEST"
     echo "Installed $DEST"
 done
+# Desktop notifications run in the owner's own session, as the owner.
+mkdir -p /etc/systemd/user
+sed -e "s|__DEPLOY_DIR__|${DEPLOY_DIR}|g" -e "s|__STATE_DIR__|${STATE_DIR}|g" \
+    "$KAIA_PROJECT_DIR/scripts/kaia-notify.service" > /etc/systemd/user/kaia-notify.service
+chmod 644 /etc/systemd/user/kaia-notify.service
+echo "Installed /etc/systemd/user/kaia-notify.service"
+
 # Canary flag files (~/flag.txt, /root/root.txt) must exist before the gate
 # starts: the honeypot registers them by inode at startup. The helper never
 # overwrites a file it cannot prove is a canary.
@@ -345,6 +362,8 @@ printf '%s\n' "KAIA_CAPABILITY_TOKEN_SECRET=$secret_val" > /etc/kaia/secret.env
 chmod 600 /etc/kaia/secret.env
 printf '%s\n' "KAIA_STATE_DIR=$STATE_DIR" > /etc/kaia/state.env
 chmod 600 /etc/kaia/state.env
+printf '%s\n' "KAIA_LAN_SENSORS=$sensors_val" > /etc/kaia/sensors.env
+chmod 600 /etc/kaia/sensors.env
 
 systemctl daemon-reload
 systemctl enable kaia-restore-blocks.service 2>/dev/null || true
@@ -354,6 +373,12 @@ systemctl enable kaia-policy-gate.service
 systemctl enable --now kaia-health-check.timer
 systemctl enable --now kaia-package-verify.timer
 systemctl enable --now kaia-vuln-check.timer
+# Starts with the next login; an open session gets it (or its new version) now.
+systemctl --global enable kaia-notify.service 2>/dev/null || true
+if [ -n "$CANARY_OWNER" ] && [ "$CANARY_OWNER" != "root" ]; then
+    systemctl --user --machine="${CANARY_OWNER}@.host" daemon-reload 2>/dev/null &&
+        systemctl --user --machine="${CANARY_OWNER}@.host" restart kaia-notify.service 2>/dev/null || true
+fi
 
 echo
 echo "==> Deployment installed; the Policy Gate is NOT started automatically."

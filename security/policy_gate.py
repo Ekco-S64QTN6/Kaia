@@ -466,9 +466,12 @@ class PolicyGate:
             except socket.timeout:
                 continue
             except Exception as e:
-                if self.is_running:
-                    logger.error(f"Error accepting socket connection: {e}")
-                break
+                if not self.is_running or self.server_socket.fileno() < 0:
+                    break
+                # Out of descriptors, threads or memory for a moment: leaving the
+                # loop here ended the whole gate, monitors and all.
+                logger.error(f"Error accepting socket connection: {e}")
+                time.sleep(0.2)
 
     MAX_IPC_FRAME_BYTES = 1024 * 1024
     MAX_IPC_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -1060,6 +1063,19 @@ class PolicyGate:
 
 if __name__ == "__main__":
     import sys
+    # First, so that what the database and the monitors say while they start is
+    # in the journal and the log file as well.
+    from logging.handlers import RotatingFileHandler
+    os.makedirs(os.path.dirname(config.LOG_FILE_PATH), exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            RotatingFileHandler(config.LOG_FILE_PATH, maxBytes=5*1024*1024, backupCount=3),
+            logging.StreamHandler(sys.stdout)
+        ]
+    )
+
     import security.db
     from security.tamper_detection import TamperDetector
     from security.rule_engine import RuleEngine
@@ -1077,6 +1093,7 @@ if __name__ == "__main__":
 
     # Initialize security DB
     security.db.initialize_db()
+    security.db.hold_open()
 
     # Package monitoring is observational; an absent/unreadable pacman.log is
     # reported by the collector and must not prevent the Policy Gate starting.
@@ -1099,19 +1116,6 @@ if __name__ == "__main__":
         live_secret=config.CAPABILITY_TOKEN_SECRET,
     )
     secret_exposure.start()
-    
-    # Configure logging with rotation and stdout
-    from logging.handlers import RotatingFileHandler
-    import config
-    os.makedirs(os.path.dirname(config.LOG_FILE_PATH), exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=[
-            RotatingFileHandler(config.LOG_FILE_PATH, maxBytes=5*1024*1024, backupCount=3),
-            logging.StreamHandler(sys.stdout)
-        ]
-    )
     
     detector = TamperDetector()
     detector.start()
@@ -1169,6 +1173,10 @@ if __name__ == "__main__":
     honeypots = HoneypotCoordinator.get_instance()
     honeypots.start(ebpf_engine=ebpf)
     
+    # Tripwires on the local network (KAIA_LAN_SENSORS); the gate asks, they never call.
+    from security import lan_sensors
+    lan_sensor_monitor = lan_sensors.start_from_environment(config.CAPABILITY_TOKEN_SECRET, ebpf)
+
     # Publish every control's state for the HUD and kaia-health-check.timer.
     # The gate reads the firewall itself and publishes it, so the dashboards do
     # not send an audited request every few seconds to learn it (#105).
@@ -1222,6 +1230,7 @@ if __name__ == "__main__":
         ebpf.stop()
         discovery.stop()
         honeypots.stop()
+        lan_sensor_monitor.stop()
         pacman_monitor.stop()
         package_attestation.stop()
         secret_exposure.stop()
@@ -1232,3 +1241,4 @@ if __name__ == "__main__":
             if _b is not None:
                 _b.persist(force=True)
         health_publisher.stop()
+        security.db.release()

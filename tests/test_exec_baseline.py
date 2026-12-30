@@ -74,11 +74,8 @@ def test_corrupt_or_symlinked_state_restarts_learning_safely(tmp_path):
     assert b.learning and b.known == set()
 
 
-def test_engine_feeds_the_baseline_and_never_lets_it_break_telemetry():
+def test_gate_wiring_is_alert_only():
     from pathlib import Path
-    src = Path("security/ebpf_telemetry.py").read_text()
-    assert "baseline.observe(clean_filename, clean_comm, clean_pid)" in src
-    assert 'logger.error("Exec baseline failed: %s", e)' in src
     gate = Path("security/policy_gate.py").read_text()
     assert "ebpf.exec_baseline = ExecBaseline(" in gate and "persist(force=True)" in gate
     assert "trigger_lockdown" not in Path(bb.__file__).read_text()

@@ -21,7 +21,7 @@ def test_firewall_lifecycle_in_private_namespaces(tmp_path):
                KAIA_CAPABILITY_TOKEN_SECRET="isolated-firewall-test")
     with open("/proc/self/ns/net", "rb") as namespace:
         fd = namespace.fileno()
-        for phase in ("block", "restore", "empty"):
+        for phase in ("block", "restore", "empty", "drill"):
             subprocess.run([*prefix, sys.executable, "-I", __file__, phase, str(fd)],
                            pass_fds=(fd,), env=env, check=True, timeout=30)
 
@@ -44,6 +44,7 @@ def _exercise(phase, parent_fd):
     import config
     from scripts import kaia_restore_blocks as replay
     from security import db, policy_gate
+    from security.firewall_state import kaia_block_rule_count
 
     db.initialize_db()
     config.GLOBAL_PERMISSIONS = config.WORKSPACE_PERMISSIONS = {"block_ip", "unblock_ip"}
@@ -65,7 +66,11 @@ def _exercise(phase, parent_fd):
         issue("block_ip", ip4, "udp", 53)
         for _ in range(2):
             issue("block_ip", ip6, "tcp", 443)
-        assert ruleset().count(" drop") == 4
+        # An address is cut off both ways, one port only inbound.
+        assert f"ip saddr {ip4} drop" in ruleset() and f"ip daddr {ip4} drop" in ruleset()
+        assert ruleset().count(" drop") == 5 and kaia_block_rule_count(ruleset()) == 4
+        issue("block_ip", ip4)
+        assert ruleset().count(" drop") == 5
         issue("unblock_ip", ip4, "tcp", 443)
         assert f"{ip4} tcp dport 443" not in ruleset()
         records = replay.rotation_seed(str(ledger))
@@ -74,13 +79,27 @@ def _exercise(phase, parent_fd):
     elif phase == "restore":
         assert replay.main() == 0
         restored = ruleset()
-        assert restored.count(" drop") == 3
+        assert restored.count(" drop") == 4 and f"ip daddr {ip4} drop" in restored
         assert f"{ip6} tcp dport 443 drop" in restored and f"{ip4} drop" in restored
         issue("unblock_ip", ip6, "tcp", 443)
         issue("unblock_ip", ip4)
         assert ruleset().count(" drop") == 1 and f"{ip4} udp dport 53 drop" in ruleset()
         issue("unblock_ip", ip4, "udp", 53)
         assert " drop" not in ruleset()
+    elif phase == "drill":
+        from scripts import kaia_drill
+
+        def ask(action):
+            return gate.evaluate_and_execute({
+                "action": action, "target_ip": kaia_drill.TARGET, "protocol": "all", "port": None,
+                "session_id": "drill", "justification": "drill",
+                "capability_token": policy_gate.generate_capability_token(action, kaia_drill.TARGET)})
+        results = kaia_drill.drill(ask, ledger)
+        assert len(results) == 6 and all(held for _, held in results), results
+        assert " drop" not in ruleset()
+        # A gate that only says yes is found out.
+        lying = kaia_drill.drill(lambda action: {"status": "success"}, ledger)
+        assert [held for _, held in lying] == [True, False, False, True, True, False], lying
     else:
         assert replay.main() == 0
         assert not ruleset().strip() and not replay.collect_blocks(str(ledger))

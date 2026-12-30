@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 # Bound pending honeypot detections separately from the bounded dashboard histories.
 HONEYPOT_HITS_MAX_ENTRIES = 1000
+# Newest outbound destination per process, for describing who read a decoy.
+LAST_PEER_MAX_ENTRIES = 2048
 
 # Order matches the count_drop() indexes in bpf_text.
 RINGBUF_STREAMS = (
@@ -24,9 +26,27 @@ RINGBUF_STREAMS = (
 RINGBUF_DROP_REPORT_INTERVAL = 30.0
 
 
-def ConnBaselineDescribe(comm, address, port):
-    from security.behaviour_baseline import ConnBaseline
-    return ConnBaseline.describe(comm, address, port)
+def _text(raw) -> str:
+    """A fixed-size C string from a probe."""
+    return bytes(raw).split(b"\0", 1)[0].decode("utf-8", "ignore")
+
+
+def _is_loopback(address: str) -> bool:
+    return address.startswith("127.") or address == "::1"
+
+
+def ancestry(pid: int, proc_root: str = "/proc", depth: int = 5) -> list:
+    """Names of ``pid`` and its ancestors, nearest first, stopping before init."""
+    names = []
+    while pid > 1 and len(names) < depth:
+        try:
+            with open(os.path.join(proc_root, str(pid), "stat"), encoding="utf-8", errors="replace") as f:
+                stat_line = f.read(4096)
+            names.append(stat_line[stat_line.index("(") + 1:stat_line.rindex(")")])
+            pid = int(stat_line[stat_line.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return names
 
 
 def kernel_build_tree_present(release: str = None, modules_root: str = "/lib/modules") -> bool:
@@ -44,7 +64,8 @@ def kernel_build_tree_present(release: str = None, modules_root: str = "/lib/mod
 KPROBES = (
     ("probe_security_file_open", "security_file_open",
      "honeypot inode matching (relative paths, ./x, grep -r)"),
-    ("probe_tcp_v4_connect", "tcp_v4_connect", "outbound connection telemetry"),
+    ("probe_tcp_v4_connect", "tcp_v4_connect", "outbound IPv4 connection telemetry"),
+    ("probe_tcp_v6_connect", "tcp_v6_connect", "outbound IPv6 connection telemetry"),
     ("probe_tcp_retransmit_skb", "tcp_retransmit_skb", "retransmission telemetry"),
 )
 # Attached together or not at all: commit_creds without the exec marker would
@@ -108,6 +129,7 @@ bpf_text = """
 #include <linux/sched.h>
 #include <linux/fs.h>
 #include <linux/in.h>
+#include <linux/in6.h>
 // struct sock (tcp_v4_connect / tcp_retransmit_skb probes). Without it newer
 // kernels leave the type incomplete and the WHOLE program fails to compile,
 // which silently disabled every probe, honeypots included.
@@ -131,10 +153,50 @@ static __always_inline void count_drop(u32 stream) {
     }
 }
 
+// Who a task really is. comm belongs to a *thread* and anything may set it:
+// Python 3.14 calls its main thread "MainThread", GLib workers are "pool-17",
+// and prctl(PR_SET_NAME) lets an intruder pick "firefox". The baselines need a
+// stable identity, so they get the file name of the program being executed.
+#define PROGRAM_LEN 32
+static __always_inline void read_program(struct task_struct *task, char *dst) {
+    struct mm_struct *mm = NULL;
+    struct file *exe = NULL;
+    struct dentry *entry = NULL;
+    const unsigned char *name = NULL;
+    bpf_probe_read_kernel(&mm, sizeof(mm), &task->mm);
+    if (!mm) {
+        return;  // kernel thread
+    }
+    bpf_probe_read_kernel(&exe, sizeof(exe), &mm->exe_file);
+    if (!exe) {
+        return;
+    }
+    bpf_probe_read_kernel(&entry, sizeof(entry), &exe->f_path.dentry);
+    if (!entry) {
+        return;
+    }
+    bpf_probe_read_kernel(&name, sizeof(name), &entry->d_name.name);
+    if (name) {
+        bpf_probe_read_kernel_str(dst, PROGRAM_LEN, name);
+    }
+}
+
+static __always_inline void read_parent(struct task_struct *task, u32 *pid, char *comm) {
+    struct task_struct *parent = NULL;
+    bpf_probe_read_kernel(&parent, sizeof(parent), &task->real_parent);
+    if (!parent) {
+        return;
+    }
+    bpf_probe_read_kernel(pid, sizeof(*pid), &parent->tgid);
+    bpf_probe_read_kernel_str(comm, 16, &parent->comm);
+}
+
 struct exec_event_t {
     u32 pid;
     u32 uid;
+    u32 ppid;
     char comm[16];
+    char pcomm[16];
     char filename[256];
 };
 BPF_RINGBUF_OUTPUT(exec_events, 256);  // 1024 KiB, shared by all CPUs
@@ -142,8 +204,11 @@ BPF_RINGBUF_OUTPUT(exec_events, 256);  // 1024 KiB, shared by all CPUs
 struct tcp_connect_event_t {
     u32 pid;
     char comm[16];
-    u32 daddr;
+    char program[PROGRAM_LEN];
+    u32 daddr;       // IPv4 destination; unused when is_v6
+    u8 daddr6[16];
     u16 dport;
+    u16 is_v6;
 };
 BPF_RINGBUF_OUTPUT(tcp_connect_events, 64);  // 256 KiB, shared by all CPUs
 
@@ -192,6 +257,9 @@ struct open_event_t {
     char comm[16];
     char filename[256];
     u32 flags;
+    u32 uid;
+    u32 ppid;        // decoy and canary hits only
+    char pcomm[16];
 };
 BPF_RINGBUF_OUTPUT(openat2_events, 256);  // 1024 KiB: 256 KiB overflowed ~10x a day on the host
 BPF_RINGBUF_OUTPUT(honeypot_events, 64);  // 256 KiB, shared by all CPUs
@@ -199,6 +267,7 @@ BPF_RINGBUF_OUTPUT(honeypot_events, 64);  // 256 KiB, shared by all CPUs
 struct delete_event_t {
     u32 pid;
     char comm[16];
+    char program[PROGRAM_LEN];
     char filename[256];
 };
 BPF_RINGBUF_OUTPUT(delete_events, 256);  // 1024 KiB, shared by all CPUs
@@ -230,18 +299,27 @@ int probe_security_file_open(struct pt_regs *ctx, struct file *file) {
     data.pid = bpf_get_current_pid_tgid() >> 32;
     bpf_get_current_comm(&data.comm, sizeof(data.comm));
     data.flags = *idx | 0x80000000;
+    data.uid = bpf_get_current_uid_gid();
+    read_parent((struct task_struct *)bpf_get_current_task(), &data.ppid, data.pcomm);
     if (honeypot_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
         count_drop(5);  // honeypot_events
     }
     return 0;
 }
 
-TRACEPOINT_PROBE(syscalls, sys_enter_execve) {
+// Programs that really started. sys_enter_execve also fires for every attempt
+// that fails, and a shell or libc tries a name in each PATH directory: one "cc"
+// became six first-seen "executables", which then counted as known, so a real
+// file planted at one of those paths later would have gone unreported.
+// This tracepoint fires only once an exec has succeeded, and covers execveat.
+TRACEPOINT_PROBE(sched, sched_process_exec) {
     struct exec_event_t data = {};
     data.pid = bpf_get_current_pid_tgid() >> 32;
     data.uid = bpf_get_current_uid_gid();
     bpf_get_current_comm(&data.comm, sizeof(data.comm));
-    bpf_probe_read_user_str(&data.filename, sizeof(data.filename), args->filename);
+    read_parent((struct task_struct *)bpf_get_current_task(), &data.ppid, data.pcomm);
+    u32 name_offset = args->data_loc_filename & 0xFFFF;
+    bpf_probe_read_kernel_str(&data.filename, sizeof(data.filename), (char *)args + name_offset);
     if (exec_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
         count_drop(0);  // exec_events
     }
@@ -261,9 +339,38 @@ int probe_tcp_v4_connect(struct pt_regs *ctx, struct sock *sk,
     struct tcp_connect_event_t data = {};
     data.pid = bpf_get_current_pid_tgid() >> 32;
     bpf_get_current_comm(&data.comm, sizeof(data.comm));
+    read_program((struct task_struct *)bpf_get_current_task(), data.program);
     data.daddr = requested.sin_addr.s_addr;
     data.dport = bpf_ntohs(requested.sin_port);
     
+    if (tcp_connect_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
+        count_drop(1);  // tcp_connect_events
+    }
+    return 0;
+}
+
+int probe_tcp_v6_connect(struct pt_regs *ctx, struct sock *sk,
+                         struct sockaddr *uaddr, int addr_len) {
+    // SIN6_LEN_RFC2133: the shortest length the kernel accepts, which ends
+    // before sin6_scope_id.
+    struct sockaddr_in6 requested = {};
+    if (addr_len < 24 ||
+        bpf_probe_read_kernel(&requested, 24, uaddr) != 0 ||
+        requested.sin6_family != AF_INET6) {
+        return 0;
+    }
+    // ::ffff:a.b.c.d is handed on to tcp_v4_connect, which reports it.
+    if (requested.sin6_addr.s6_addr32[0] == 0 && requested.sin6_addr.s6_addr32[1] == 0 &&
+        requested.sin6_addr.s6_addr32[2] == bpf_htonl(0xffff)) {
+        return 0;
+    }
+    struct tcp_connect_event_t data = {};
+    data.pid = bpf_get_current_pid_tgid() >> 32;
+    bpf_get_current_comm(&data.comm, sizeof(data.comm));
+    read_program((struct task_struct *)bpf_get_current_task(), data.program);
+    __builtin_memcpy(data.daddr6, &requested.sin6_addr, sizeof(data.daddr6));
+    data.is_v6 = 1;
+    data.dport = bpf_ntohs(requested.sin6_port);
     if (tcp_connect_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
         count_drop(1);  // tcp_connect_events
     }
@@ -377,9 +484,11 @@ TRACEPOINT_PROBE(syscalls, sys_enter_openat) {
     // stack, and the verifier rejected the whole program.
     u32 *val = honeypot_paths.lookup((struct honeypot_key_t *)data.filename);
     if (val) {
+        data.uid = bpf_get_current_uid_gid();
+        read_parent((struct task_struct *)bpf_get_current_task(), &data.ppid, data.pcomm);
         if (honeypot_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
-        count_drop(5);  // honeypot_events
-    }
+            count_drop(5);  // honeypot_events
+        }
     }
     
     // Do not stream every openat call through Python: that event is very high
@@ -400,9 +509,11 @@ TRACEPOINT_PROBE(syscalls, sys_enter_openat2) {
     // stack, and the verifier rejected the whole program.
     u32 *val = honeypot_paths.lookup((struct honeypot_key_t *)data.filename);
     if (val) {
+        data.uid = bpf_get_current_uid_gid();
+        read_parent((struct task_struct *)bpf_get_current_task(), &data.ppid, data.pcomm);
         if (honeypot_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
-        count_drop(5);  // honeypot_events
-    }
+            count_drop(5);  // honeypot_events
+        }
     }
 
     if (openat2_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
@@ -415,6 +526,7 @@ TRACEPOINT_PROBE(syscalls, sys_enter_unlinkat) {
     struct delete_event_t data = {};
     data.pid = bpf_get_current_pid_tgid() >> 32;
     bpf_get_current_comm(&data.comm, sizeof(data.comm));
+    read_program((struct task_struct *)bpf_get_current_task(), data.program);
     bpf_probe_read_user_str(&data.filename, sizeof(data.filename), args->pathname);
     if (delete_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
         count_drop(6);  // delete_events
@@ -443,6 +555,10 @@ class EBPFTelemetryEngine:
         self.open_deque = deque(maxlen=500)
         self.delete_deque = deque(maxlen=500)
         self.conn_deque = deque(maxlen=500)
+        self._last_peer = {}
+        # Tripwire computers (security/lan_sensors.py) and who here connected to them.
+        self.watched_hosts = frozenset()
+        self._watched_contacts = {}
         self.retrans_deque = deque(maxlen=500)
         self.priv_deque = deque(maxlen=500)
         self._priv_window_start = 0.0
@@ -663,18 +779,20 @@ class EBPFTelemetryEngine:
         clean_pid = int(clean.get("pid")) if clean.get("pid") else event.pid
         clean_comm = clean.get("comm", "")
         clean_filename = clean.get("path", "")
+        clean_parent = sanitize_telemetry({"comm": event.pcomm.decode("utf-8", "ignore")}).get("comm", "")
         with self.lock:
             self.exec_deque.append({
                 "pid": clean_pid,
                 "uid": event.uid,
                 "comm": clean_comm,
+                "parent": clean_parent,
                 "filename": clean_filename,
                 "timestamp": time.time()
             })
         baseline = self.exec_baseline
         if baseline is not None:
             try:
-                baseline.observe(clean_filename, clean_comm, clean_pid)
+                baseline.observe(clean_filename, clean_comm, clean_pid, clean_parent)
             except Exception as e:
                 logger.error("Exec baseline failed: %s", e)
 
@@ -708,6 +826,7 @@ class EBPFTelemetryEngine:
             "comm": comm,
             "path": filename,
         })
+        program = sanitize_telemetry({"comm": _text(event.program)}).get("comm", "")
         record = {
             "syscall": "sys_enter_unlinkat",
             "pid": int(clean.get("pid") or event.pid),
@@ -721,13 +840,16 @@ class EBPFTelemetryEngine:
         rates = self.delete_baseline
         if rates is not None:
             try:
-                rates.observe(record["comm"], record["pid"], record["filename"])
+                rates.observe(program or record["comm"], record["pid"], record["filename"])
             except Exception as e:
                 logger.error("Deletion-rate baseline failed: %s", e)
 
     def _handle_tcp_connect(self, cpu, data, size):
         event = self.bpf["tcp_connect_events"].event(data)
-        daddr_str = socket.inet_ntoa(struct.pack("=I", event.daddr))
+        if event.is_v6:
+            daddr_str = socket.inet_ntop(socket.AF_INET6, bytes(event.daddr6))
+        else:
+            daddr_str = socket.inet_ntoa(struct.pack("=I", event.daddr))
         comm = event.comm.decode("utf-8", "ignore")
         from security.telemetry_sanitizer import sanitize_telemetry
         raw = {"pid": str(event.pid), "comm": comm, "ip": daddr_str, "port": str(event.dport)}
@@ -736,15 +858,31 @@ class EBPFTelemetryEngine:
         clean_comm = clean.get("comm", "")
         clean_daddr = clean.get("ip", "")
         clean_dport = int(clean.get("port")) if clean.get("port") else event.dport
+        program = sanitize_telemetry({"comm": _text(event.program)}).get("comm", "") or clean_comm
+        if clean_daddr in self.watched_hosts:
+            if clean_pid == os.getpid():
+                return      # the gate asking its own tripwire for news
+            with self.lock:
+                # Kept apart: a port scan would push itself out of conn_deque.
+                self._watched_contacts[(clean_daddr, clean_dport)] = {
+                    "pid": clean_pid, "program": program, "daddr": clean_daddr, "dport": clean_dport}
+                while len(self._watched_contacts) > LAST_PEER_MAX_ENTRIES:
+                    self._watched_contacts.pop(next(iter(self._watched_contacts)))
         conn_baseline = self.conn_baseline
         # Loopback (local services, dev servers on random ports) is not outbound.
-        if conn_baseline is not None and clean_daddr and not clean_daddr.startswith("127."):
+        outbound = bool(clean_daddr) and not _is_loopback(clean_daddr)
+        if conn_baseline is not None and outbound:
             try:
-                conn_baseline.observe(ConnBaselineDescribe(clean_comm, clean_daddr, clean_dport),
-                                      clean_comm, clean_pid)
+                conn_baseline.observe(conn_baseline.describe(program, clean_daddr, clean_dport),
+                                      program, clean_pid)
             except Exception as e:
                 logger.error("Connection baseline failed: %s", e)
         with self.lock:
+            if outbound:
+                self._last_peer.pop(clean_pid, None)
+                self._last_peer[clean_pid] = (clean_daddr, clean_dport)
+                while len(self._last_peer) > LAST_PEER_MAX_ENTRIES:
+                    self._last_peer.pop(next(iter(self._last_peer)))
             self.conn_deque.append({
                 "pid": clean_pid,
                 "comm": clean_comm,
@@ -878,6 +1016,13 @@ class EBPFTelemetryEngine:
         clean_pid = int(clean.get("pid")) if clean.get("pid") else event.pid
         clean_comm = clean.get("comm", "")
         clean_filename = clean.get("path", "")
+        # Read the ancestors now: the reader is usually gone within milliseconds,
+        # but the shell, agent or service that started it is still there.
+        ppid = int(event.ppid)
+        parents = ancestry(ppid) or [_text(event.pcomm)]
+        parents = [n for n in (sanitize_telemetry({"comm": p}).get("comm", "") for p in parents) if n]
+        with self.lock:
+            peer = self._last_peer.get(clean_pid) or self._last_peer.get(ppid)
         with self.honeypot_lock:
             # An absolute-path open matches both the path probe and the inode
             # probe; report it once.
@@ -900,6 +1045,9 @@ class EBPFTelemetryEngine:
                 "pid": clean_pid,
                 "comm": clean_comm,
                 "filename": clean_filename,
+                "uid": int(event.uid),
+                "parents": parents,
+                "peer": f"{peer[0]} port {peer[1]}" if peer else "",
                 "timestamp": time.time()
             })
 
@@ -908,6 +1056,11 @@ class EBPFTelemetryEngine:
     def get_recent_connections(self, n=20) -> list:
         with self.lock:
             return list(self.conn_deque)[-n:]
+
+    def get_watched_contacts(self) -> list:
+        """The newest connection from this computer to each port of a tripwire."""
+        with self.lock:
+            return list(self._watched_contacts.values())
 
     def get_recent_execs(self, n=20) -> list:
         with self.lock:

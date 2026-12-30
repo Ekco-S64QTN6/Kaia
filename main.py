@@ -161,9 +161,68 @@ def _read_documents(reader_factory):
     return documents
 
 
+INDEXED_DOCUMENTS_FILE = "indexed_documents.json"
+
+
+def _document_manifest() -> dict:
+    """{path: [size, mtime_ns]} of every file the index is built from."""
+    manifest = {}
+    for directory in (config.GENERAL_KNOWLEDGE_DIR, config.PERSONAL_CONTEXT_DIR):
+        for root, _, files in os.walk(directory):
+            for name in files:
+                path = os.path.join(root, name)
+                try:
+                    info = os.stat(path)
+                except FileNotFoundError:
+                    continue
+                manifest[path] = [info.st_size, info.st_mtime_ns]
+    return manifest
+
+
+def _indexed_manifest() -> Optional[dict]:
+    """The manifest the stored index was built from, or None if it has none."""
+    try:
+        with open(os.path.join(config.LLAMA_INDEX_METADATA_PATH, INDEXED_DOCUMENTS_FILE), encoding="utf-8") as f:
+            manifest = json.load(f)
+        return manifest if isinstance(manifest, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _build_index(vector_store, storage_context, all_docs, manifest):
+    """Index ``all_docs`` in place of whatever the collection holds.
+
+    The collection only ever gained rows: each rebuild added every document
+    again, and a deleted document stayed searchable. New rows go in first, so a
+    failure (Ollama gone half-way) leaves the old index as it was.
+    """
+    from llama_index.core import VectorStoreIndex
+
+    collection = vector_store.client
+    old_ids = collection.get(include=[])["ids"]
+    try:
+        with suppress_stdout():
+            index = VectorStoreIndex.from_documents(all_docs, storage_context=storage_context)
+    except BaseException:
+        before = set(old_ids)
+        _delete_rows(collection, [i for i in collection.get(include=[])["ids"] if i not in before])
+        raise
+    with suppress_stdout():
+        index.storage_context.persist(persist_dir=config.LLAMA_INDEX_METADATA_PATH)
+    _delete_rows(collection, old_ids)
+    with open(os.path.join(config.LLAMA_INDEX_METADATA_PATH, INDEXED_DOCUMENTS_FILE), "w", encoding="utf-8") as f:
+        json.dump(manifest, f)
+    return index
+
+
+def _delete_rows(collection, ids, batch=1000):
+    for start in range(0, len(ids), batch):
+        collection.delete(ids=ids[start:start + batch])
+
+
 def build_or_load_index(vector_store: "ChromaVectorStore", force_rebuild: bool = False):
     """Build or load the LlamaIndex from storage, checking for staleness."""
-    from llama_index.core import SimpleDirectoryReader, StorageContext, VectorStoreIndex, load_index_from_storage
+    from llama_index.core import SimpleDirectoryReader, StorageContext, load_index_from_storage
 
     print(f"{config.COLOR_BLUE}Loading/Building LlamaIndex...{config.COLOR_RESET}")
     try:
@@ -172,27 +231,11 @@ def build_or_load_index(vector_store: "ChromaVectorStore", force_rebuild: bool =
         
         should_build = force_rebuild or not index_exists
         
-        if index_exists and not force_rebuild:
-            # Check for staleness
-            try:
-                # Get latest modification time of any file in data directories
-                last_doc_mtime = 0
-                for doc_dir in [config.GENERAL_KNOWLEDGE_DIR, config.PERSONAL_CONTEXT_DIR]:
-                    if doc_dir.exists():
-                        for root, _, files in os.walk(doc_dir):
-                            for f in files:
-                                mtime = os.path.getmtime(os.path.join(root, f))
-                                if mtime > last_doc_mtime:
-                                    last_doc_mtime = mtime
-                
-                # Get index creation/modification time
-                index_mtime = os.path.getmtime(config.LLAMA_INDEX_METADATA_PATH)
-                
-                if last_doc_mtime > index_mtime:
-                    print(f"{config.COLOR_YELLOW}Index is stale (new documents found). Rebuilding...{config.COLOR_RESET}")
-                    should_build = True
-            except Exception as e:
-                logger.warning(f"Could not check index freshness: {e}")
+        # Compared file by file: added, changed and deleted documents all count.
+        manifest = _document_manifest()
+        if index_exists and not force_rebuild and manifest != _indexed_manifest():
+            print(f"{config.COLOR_YELLOW}Index is stale (documents changed). Rebuilding...{config.COLOR_RESET}")
+            should_build = True
 
         if should_build:
             print(f"{config.COLOR_BLUE}{'Rebuilding' if index_exists else 'Building'} index from documents...{config.COLOR_RESET}")
@@ -201,9 +244,7 @@ def build_or_load_index(vector_store: "ChromaVectorStore", force_rebuild: bool =
                 print(f"{config.COLOR_YELLOW}Warning: No documents found to build index.{config.COLOR_RESET}")
                 return None
 
-            with suppress_stdout():
-                index = VectorStoreIndex.from_documents(all_docs, storage_context=storage_context)
-                index.storage_context.persist(persist_dir=config.LLAMA_INDEX_METADATA_PATH)
+            index = _build_index(vector_store, storage_context, all_docs, manifest)
             print(f"{config.COLOR_GREEN}Index built and saved.{config.COLOR_RESET}")
         else:
             print(f"{config.COLOR_BLUE}Loading existing index...{config.COLOR_RESET}")

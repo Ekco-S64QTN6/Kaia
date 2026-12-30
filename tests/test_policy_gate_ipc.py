@@ -3,6 +3,7 @@ os.environ.setdefault("KAIA_CAPABILITY_TOKEN_SECRET", "test_signing_secret_key_2
 
 import json
 import socket
+import threading
 
 import pytest
 
@@ -435,3 +436,39 @@ def test_client_uses_one_deadline_for_the_entire_reply(client_socket, monkeypatc
     assert not ok and "timed out" in result["message"]
     assert client_socket.fragments == [b"}"]
     assert client_socket.closed
+
+
+def test_a_passing_accept_error_does_not_end_the_gate(tmp_path, monkeypatch):
+    """Any error but a timeout left the loop, which stopped the whole daemon."""
+    import errno
+    import time as time_module
+    path = str(tmp_path / "gate.sock")
+    gate = PolicyGate()
+    gate.socket_path = path
+    real_socket = socket.socket
+    failures = [OSError(errno.EMFILE, "Too many open files")] * 2
+
+    class Flaky(real_socket):
+        def accept(self):
+            if failures:
+                raise failures.pop()
+            return super().accept()
+
+    monkeypatch.setattr(socket, "socket", Flaky)
+    gate.is_running = True
+    thread = threading.Thread(target=gate._run_server, daemon=True)
+    thread.start()
+    try:
+        deadline = time_module.time() + 5
+        while (failures or not os.path.exists(path)) and time_module.time() < deadline:
+            time_module.sleep(0.02)
+        assert not failures and thread.is_alive()
+        with real_socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(path)
+            client.sendall(_frame(json.dumps({"request_id": "after", "action": 7, "payload": {}}).encode()))
+            assert _recv_frame(client)["approved"] is False
+    finally:
+        gate.stop()
+        thread.join(5)
+        assert not thread.is_alive()

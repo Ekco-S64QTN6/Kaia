@@ -214,6 +214,7 @@ SERVICE_RESTART_ALLOWLIST = ["nginx", "postgresql", "ollama"]
 # hook priority survives ufw reloads and is trivial to audit or flush.
 NFT_BLOCK_TABLE = "kaia_block"
 NFT_BLOCK_CHAIN = "input"
+NFT_BLOCK_OUTPUT_CHAIN = "output"
 NFT_BLOCK_PRIORITY = -10
 
 # --- Integrity baseline -------------------------------------------------------

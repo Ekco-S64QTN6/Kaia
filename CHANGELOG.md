@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Second review, tripwires and notifications, 2026-12-29
+
+A review of the whole program against copies of the live state, with the real gate running under
+systemd on the host's kernel in a disposable virtual machine.
+
+**What was wrong**
+
+- **Most "unusual location" alerts were not programs at all.** The probe watched the *start* of
+  `execve`, so a shell looking for `cc` in every `PATH` folder produced one alert per folder that
+  does not hold it. Those paths were then learned as normal, and a program planted there would have
+  passed unseen. The probe now uses `sched_process_exec`: programs that really started, with who
+  started them.
+- **The owner's dashboard could not read the event history.** The gate opened and closed the
+  database for each event. SQLite then removes its helper files, and a reader without write access
+  cannot open the database without them. The dashboard caught the error and showed zero. The gate now
+  keeps one connection open, the readers have a safe way in when it is stopped, and what cannot be
+  read is shown as unreadable.
+- **The connection baseline did not know who was connecting.** It learned thread names, so every
+  worker thread looked new. It now learns the program. IPv6 connections are observed too.
+- **"Blocked" was written on decoy events that blocked nobody.** They are now `observed`, and name
+  the user, the programs that led to the reader and the last address it talked to. The installed
+  unit cannot look into other users' processes, so automatic blocking on a file read does not happen
+  there; control health says so. Granting that is a separate decision.
+- **A block only worked inwards.** A program here could keep sending to a blocked address. Blocking
+  an address now drops both directions, in one nftables transaction. Blocks for one port stay
+  inbound. Existing blocks gain the second rule at the next boot replay.
+- **Reindexing documents added them again** instead of replacing them, and a failed rebuild could
+  leave no index. New rows go in first, then the old ones go.
+- The gate's accept loop ended at the first passing socket error. The dashboard guessed CPU power,
+  always showed 0 % CPU for services, and took any command line containing a service's name for the
+  service. A network outage was logged every few seconds. Old lockdown snapshots were never removed.
+
+**What is new**
+
+- **[Network tripwire](docs/LAN_SENSOR.md):** a decoy for a spare computer such as a Raspberry Pi.
+  One contact is a critical event. If the visitor is this computer, the event names the program.
+- **Desktop notifications** (`kaia-notify.service`, in the owner's session): critical events at once,
+  high ones gathered by the hour, a control that failed or recovered, and one line a day so that
+  silence means something. No network, no privileges.
+- **`scripts/kaia_drill.py`** proves on the installed gate that a block works, rule and ledger, and
+  that it can be removed. `kaia-deploy-verify.sh` runs it.
+- `lan_device_first_seen`: a device this network has not seen before (level low).
+- A test starts the gate's imports and fails if any of its modules is not tamper-protected.
+- The canary texts are rewritten.
+
+**After deploying:** the executable and connection baselines were learned from the old probes and
+start again. They learn for seven days and report nothing first-seen in that time.
+
 ### Project review, 2026-12-29
 
 - **Firewall blocks could fail before creating a rule.** Local nftables 1.1.7

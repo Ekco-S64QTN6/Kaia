@@ -329,21 +329,21 @@ class KaiaCLI:
                 try:
                     # Use modern subprocess call
                     result = subprocess.run(
-                        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total,memory.used,memory.utilization", "--format=csv,noheader,nounits"],
+                        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total,memory.used", "--format=csv,noheader,nounits"],
                         capture_output=True, text=True, check=True, timeout=5
                     )
                     nvidia_smi_output = result.stdout.strip().split('\n')
                     for line in nvidia_smi_output:
                         if line:
                             parts = line.split(', ')
-                            if len(parts) == 5:
-                                name, driver, total_mem_mb, used_mem_mb, util_percent = parts
+                            if len(parts) == 4:
+                                name, driver, total_mem_mb, used_mem_mb = parts
                                 gpus.append({
                                     'name': name,
                                     'driver': driver,
                                     'memory_total': f"{float(total_mem_mb) / 1024:.2f} GB",
                                     'memory_used': f"{float(used_mem_mb) / 1024:.2f} GB",
-                                    'memory_percent': float(util_percent)
+                                    'memory_percent': round(100 * float(used_mem_mb) / float(total_mem_mb), 1)
                                 })
                 except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
                     pass # Silently fail if nvidia-smi is not available

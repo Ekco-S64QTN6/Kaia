@@ -8,14 +8,15 @@ from security.host_executor import HostExecutor, SYSTEM_BINARIES
 
 
 @pytest.mark.parametrize(
-    ("target_ip", "protocol", "port", "expected_family"),
+    ("target_ip", "protocol", "port", "rules"),
     [
-        ("192.0.2.10", "all", None, "ip"),
-        ("2001:db8::10", "tcp", 443, "ip6"),
+        ("192.0.2.10", "all", None, [
+            ("input", "ip saddr 192.0.2.10 drop"), ("output", "ip daddr 192.0.2.10 drop")]),
+        ("2001:db8::10", "tcp", 443, [("input", "ip6 saddr 2001:db8::10 tcp dport 443 drop")]),
     ],
 )
 def test_mitigation_reuses_existing_table_and_chain(
-    target_ip, protocol, port, expected_family, monkeypatch
+    target_ip, protocol, port, rules, monkeypatch
 ):
     calls = []
 
@@ -32,12 +33,30 @@ def test_mitigation_reuses_existing_table_and_chain(
     ok, _, err = HostExecutor.execute_mitigation(target_ip, protocol, port)
 
     assert ok is True, err
-    assert len(calls) == 4
+    assert len(calls) == 2 + 2 * len(rules)
     assert calls[0] == ["/usr/bin/nft", "add", "table", "inet", "kaia_block"]
-    assert calls[1][:6] == ["/usr/bin/nft", "add", "chain", "inet", "kaia_block", "input"]
-    assert calls[2][1:5] == ["-a", "-n", "list", "chain"]
-    assert calls[3][:3] == ["/usr/bin/nft", "add", "rule"]
-    assert expected_family in calls[3]
+    for (chain, _), ensure, listing in zip(rules, calls[1::2], calls[2::2]):
+        assert ensure[:6] == ["/usr/bin/nft", "add", "chain", "inet", "kaia_block", chain]
+        assert f"hook {chain} " in ensure[6]
+        assert listing[1:5] == ["-a", "-n", "list", "chain"] and listing[-1] == chain
+    # Every direction in one command, which nft applies as one transaction.
+    assert calls[-1][0] == "/usr/bin/nft"
+    assert " ".join(calls[-1][1:]).split(" ; ") == [
+        f"add rule inet kaia_block {chain} {rule}" for chain, rule in rules]
+
+
+def test_a_block_from_before_the_outbound_rule_is_completed_not_doubled(monkeypatch):
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        return True, "ip saddr 192.0.2.10 drop # handle 5" if cmd[-1] == "input" else "", ""
+
+    monkeypatch.setattr(HostExecutor, "_run_cmd", run)
+    monkeypatch.setattr("security.host_executor.protected_block_reason", lambda address: "")
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    assert HostExecutor.execute_mitigation("192.0.2.10", "all")[0]
+    assert " ".join(calls[-1][1:]) == "add rule inet kaia_block output ip daddr 192.0.2.10 drop"
 
 
 @pytest.mark.skipif(not os.access(SYSTEM_BINARIES["nft"], os.X_OK), reason="nft not installed")

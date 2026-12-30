@@ -26,7 +26,7 @@ import stat as stat_module
 import urllib.request
 import urllib.error
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple, Any
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from collections import deque
 from datetime import datetime, timedelta, UTC
 import queue
@@ -163,12 +163,45 @@ MONITORED_SERVICES: Tuple[str, ...] = (
     "PolicyGate",
 )
 
-# Fallback process-name search terms per service
-SERVICE_SEARCH_TERMS: Dict[str, str] = {
+# Display name -> systemd unit, where they differ.
+SERVICE_UNITS: Dict[str, str] = {"PolicyGate": "kaia-policy-gate.service"}
+
+# Fallback for a service run by hand: the program, or the script an interpreter
+# was started with. Matched exactly (see runs_program), never as a substring.
+SERVICE_PROGRAMS: Dict[str, str] = {
     "ollama.service": "ollama",
     "postgresql.service": "postgres",
     "PolicyGate": "policy_gate.py",
 }
+
+
+def runs_program(cmdline: Sequence[str], program: str) -> bool:
+    """Is this command line ``program`` itself, or an interpreter running it?
+
+    A substring search over every argument called the gate "running" while an
+    editor, a grep or a test had policy_gate.py on its command line.
+    """
+    args = [str(a) for a in cmdline if a]
+    if not args:
+        return False
+    # A server may rewrite its title into one string: "postgres: writer process".
+    if os.path.basename(args[0].split(" ", 1)[0].rstrip(":")) == program:
+        return True
+    if not re.match(r"python[0-9.]*$", os.path.basename(args[0])):
+        return False
+    script = next((a for a in args[1:] if not a.startswith("-")), "")
+    return os.path.basename(script) == program
+
+
+def find_program(program: str) -> int:
+    """PID of the first process running ``program``, or 0."""
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            if runs_program(proc.info.get("cmdline") or [], program):
+                return int(proc.info["pid"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return 0
 
 # Log filter keyword sets (frozen for thread safety)
 NET_FILTER_KEYWORDS: frozenset = frozenset({
@@ -587,14 +620,14 @@ def _get_honeypot_trigger_summary(conn) -> tuple:
     return total_triggers, last_actor, last_timestamp
 
 
-def _recent_block_ips(conn, since: str) -> List[str]:
-    """Five distinct recent block targets without materialising a day of events."""
+def _recent_block_ips(conn, since: str) -> List[Tuple[str, str]]:
+    """Five distinct recent block targets with the time of the newest block."""
     rows = conn.execute("""
-        SELECT actor FROM security_events
+        SELECT actor, MAX(timestamp) FROM security_events
         WHERE type = 'block_ip' AND disposition = 'approved' AND timestamp >= ?
         GROUP BY actor ORDER BY MAX(timestamp) DESC, actor LIMIT 5
     """, (since,))
-    return [row[0] for row in rows]
+    return [(row[0], row[1]) for row in rows]
 
 
 class ThreatIntelCollector(threading.Thread):
@@ -659,7 +692,7 @@ class ThreatIntelCollector(threading.Thread):
                     with read_only_db(config.SECURITY_DB_PATH) as conn:
                         unique_ips = _recent_block_ips(conn, threshold)
 
-                    for ip in unique_ips:
+                    for ip, blocked_at in unique_ips:
                         rep = threat_intel.get_ip_reputation(ip)
                         shodan = threat_intel.lookup_internetdb(ip)
                         geo = threat_intel.lookup_geoip(ip)
@@ -678,6 +711,7 @@ class ThreatIntelCollector(threading.Thread):
                         )
                         recent_blocks.append({
                             "ip": ip,
+                            "blocked_at": blocked_at,
                             "geo": geo.get("country", "Unknown"),
                             "tags": shodan.get("tags", []),
                             "ports": shodan.get("ports", []),
@@ -714,8 +748,10 @@ class ThreatIntelCollector(threading.Thread):
                 try:
                     with read_only_db(config.SECURITY_DB_PATH) as conn:
                         total_triggers, last_ip, last_time = _get_honeypot_trigger_summary(conn)
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Not 0: nobody knows how many there were.
+                    logger.warning("Cannot read the security events: %s", e)
+                    total_triggers = None
             honeypot_status = {
                 "last_trigger_ip": last_ip,
                 "last_trigger_time": last_time,
@@ -797,8 +833,9 @@ class ContainmentCollector(threading.Thread):
                             alert_row = cursor.fetchone()
                             if alert_row:
                                 last_alert_path = alert_row[0]
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("Cannot read the sentinel alerts: %s", e)
+                    sentinel_alerts = None
             
             fim_alerts = []
             fim_db_path = config.FIM_DB_PATH
@@ -924,9 +961,8 @@ class SystemSecurityCollector(threading.Thread):
             socket_exists = any(os.path.exists(p) for p in socket_paths)
             if socket_exists:
                 try:
-                    res = subprocess.run(["pgrep", "-f", "policy_gate.py"], capture_output=True, text=True)
-                    if res.returncode == 0 and res.stdout.strip():
-                        gate_pid = int(res.stdout.split()[0])
+                    gate_pid = find_program(SERVICE_PROGRAMS["PolicyGate"])
+                    if gate_pid:
                         gate_running = True
                         uptime_res = subprocess.run(["ps", "-o", "etime=", "-p", str(gate_pid)], capture_output=True, text=True)
                         if uptime_res.returncode == 0:
@@ -978,6 +1014,8 @@ class ServiceCollector:
         self._services: Dict[str, ServiceState] = {
             name: ServiceState(name=name) for name in MONITORED_SERVICES
         }
+        # cpu_percent() measures since the last call on the *same* object.
+        self._processes: Dict[str, psutil.Process] = {}
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -1015,7 +1053,7 @@ class ServiceCollector:
         # Primary: systemctl query
         try:
             result = subprocess.run(
-                ["systemctl", "show", sname,
+                ["systemctl", "show", SERVICE_UNITS.get(sname, sname),
                  "-p", "ActiveState,SubState,MainPID,NRestarts"],
                 capture_output=True, text=True, timeout=1.0,
             )
@@ -1036,24 +1074,19 @@ class ServiceCollector:
 
         # Fallback: search running processes if systemd reports inactive
         if not active or pid == 0:
-            search = SERVICE_SEARCH_TERMS.get(sname, sname.split(".")[0])
             try:
-                for proc in psutil.process_iter(["pid", "name", "cmdline"]):
-                    try:
-                        cmdline = proc.info.get("cmdline") or []
-                        if any(search in arg.lower() for arg in cmdline):
-                            active, substate, pid = True, "running", proc.info["pid"]
-                            break
-                    except (psutil.NoSuchProcess, psutil.AccessDenied,
-                            psutil.ZombieProcess):
-                        continue
+                found = find_program(SERVICE_PROGRAMS.get(sname, sname.split(".")[0]))
+                if found:
+                    active, substate, pid = True, "running", found
             except Exception:
                 pass
 
         # Get process resource usage
         if active and pid > 0:
             try:
-                p = psutil.Process(pid)
+                p = self._processes.get(sname)
+                if p is None or p.pid != pid or not p.is_running():
+                    p = self._processes[sname] = psutil.Process(pid)
                 cpu = p.cpu_percent(interval=None)
                 mem_mb = p.memory_info().rss / (1024.0 * 1024.0)
             except (psutil.NoSuchProcess, psutil.AccessDenied,
@@ -1237,7 +1270,11 @@ class TelemetryCollector:
         return tctl, tccd1
 
     def _read_cpu_power(self) -> float:
-        """Read CPU power via RAPL or estimate from utilization."""
+        """CPU power from RAPL or hwmon in watts, or 0.0 when neither is readable.
+
+        energy_uj is root-only on most kernels. An unreadable sensor is shown as
+        missing: a figure worked out from CPU load looks exactly like a reading.
+        """
         # RAPL energy_uj path (requires two samples)
         if self._rapl_path and self._rapl_is_energy:
             try:
@@ -1261,15 +1298,7 @@ class TelemetryCollector:
                     return float(f.read().strip()) / 1e6
             except (OSError, ValueError):
                 pass
-        # Estimation fallback
-        try:
-            cpu_util = psutil.cpu_percent(interval=None)
-            freq = psutil.cpu_freq()
-            curr_f = freq.current if freq else 4000.0
-            max_f = (freq.max if freq and freq.max else 5486.0)
-            return 15.0 + (88.0 - 15.0) * (cpu_util / 100.0) * (curr_f / max_f)
-        except Exception:
-            return 0.0
+        return 0.0
 
     def _check_throttling(self, tctl: float) -> bool:
         """Detect CPU throttling via kernel counters, with heuristic fallback."""
@@ -2123,12 +2152,12 @@ class KaiamonUI:
             self._safe_addstr(ty, tx, "Honeypots / Decoys:", curses.color_pair(1) | curses.A_BOLD)
             ty += 1
             triggers = hp.get("total_triggers", 0)
-            hp_color = curses.color_pair(5) | curses.A_BOLD if triggers > 0 else curses.color_pair(3)
-            self._safe_addstr(ty, tx, f" • Triggers: {triggers}", hp_color)
+            hp_color = curses.color_pair(3) if triggers == 0 else curses.color_pair(5) | curses.A_BOLD
+            self._safe_addstr(ty, tx, f" • Triggers: {'cannot read events' if triggers is None else triggers}", hp_color)
             ty += 1
-            if triggers > 0 and ty < pane.y + pane.height - 1:
+            if triggers and ty < pane.y + pane.height - 1:
                 last_ip = hp.get("last_trigger_ip", "None")
-                self._safe_addstr(ty, tx, f" • Last IP:  {last_ip}", curses.color_pair(4))
+                self._safe_addstr(ty, tx, f" • Last: {last_ip}"[:tw], curses.color_pair(4))
                 ty += 1
 
     def _draw_containment_pane(self, snap: KaiamonSnapshot) -> None:
@@ -2160,10 +2189,11 @@ class KaiamonUI:
         self._safe_addstr(cy, cx, "Script Sentinel:", curses.color_pair(1) | curses.A_BOLD)
         cy += 1
         alerts = info.get("sentinel_alerts", 0)
-        color = curses.color_pair(5) if alerts > 0 else curses.color_pair(3)
-        self._safe_addstr(cy, cx + 2, f"ALERTS: {alerts}", color | curses.A_BOLD)
+        color = curses.color_pair(3) if alerts == 0 else curses.color_pair(5)
+        self._safe_addstr(cy, cx + 2, f"ALERTS: {'cannot read events' if alerts is None else alerts}",
+                          color | curses.A_BOLD)
         cy += 1
-        if alerts > 0:
+        if alerts:
             last_path = info.get("last_alert_path", "None")
             self._safe_addstr(cy, cx + 2, f"Last: {last_path}"[-cw:], curses.color_pair(4))
             cy += 1

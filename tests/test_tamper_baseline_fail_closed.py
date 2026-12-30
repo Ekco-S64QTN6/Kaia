@@ -5,7 +5,11 @@ os.environ.setdefault("KAIA_CAPABILITY_TOKEN_SECRET", "test_signing_secret_key_2
 
 """Regression tests for integrity baseline trust boundaries."""
 
+import json
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -394,3 +398,22 @@ def test_protected_file_disappearance_still_acts_immediately(runtime, replacemen
         os.mkfifo(code)
     detector.check_integrity()
     assert detector.events == ["tamper_detected"] and len(detector.lockdowns) == 1
+
+
+def test_every_module_the_gate_loads_is_protected(tmp_path):
+    """The gate runs as root: a file it imports but does not watch is a way in."""
+    root = Path(td.__file__).resolve().parent.parent
+    code = (
+        "import json, sys\n"
+        f"sys.path[:0] = [{str(root)!r}, {str(root / 'core')!r}]\n"
+        "import security.policy_gate, security.lan_sensors, security.ebpf_telemetry\n"
+        "from security.tamper_detection import TamperDetector\n"
+        "import os\n"
+        f"loaded = {{os.path.realpath(m.__file__) for m in list(sys.modules.values()) if getattr(m, '__file__', None)}}\n"
+        f"ours = {{f for f in loaded if f.startswith({str(root) + os.sep!r}) and '/.venv/' not in f}}\n"
+        "print(json.dumps(sorted(ours - {os.path.realpath(p) for p in TamperDetector().immutable_files})))\n"
+    )
+    env = dict(os.environ, KAIA_STATE_DIR=str(tmp_path), KAIA_CAPABILITY_TOKEN_SECRET="test", PYTHON_DOTENV_DISABLED="1")
+    out = subprocess.run([sys.executable, "-B", "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout.splitlines()[-1]) == []

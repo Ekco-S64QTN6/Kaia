@@ -24,6 +24,8 @@ Environment=PYTHONPATH=__DEPLOY_DIR__:__DEPLOY_DIR__/core
 # Environment=KAIA_CAPABILITY_TOKEN_SECRET=... in this tracked file, which put
 # the live capability-token signing key into public git history.
 EnvironmentFile=/etc/kaia/secret.env
+# KAIA_LAN_SENSORS, when there are tripwires on the local network (docs/LAN_SENSOR.md).
+EnvironmentFile=-/etc/kaia/sensors.env
 ExecStart=/usr/bin/python3 __DEPLOY_DIR__/security/policy_gate.py
 Restart=always
 RestartSec=1

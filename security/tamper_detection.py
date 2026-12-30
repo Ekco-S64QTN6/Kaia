@@ -69,7 +69,9 @@ class TamperDetector:
             os.path.join(workspace, "scripts", "install_canaries.py"),
             os.path.join(workspace, "scripts", "install_decoys.py"),
             os.path.join(workspace, "scripts", "kaia-deploy-verify.sh"),
+            os.path.join(workspace, "scripts", "kaia_drill.py"),
             os.path.join(workspace, "scripts", "kaia_health_check.py"),
+            os.path.join(workspace, "scripts", "kaia_notify.py"),
             os.path.join(workspace, "scripts", "kaia_package_attest.py"),
             os.path.join(workspace, "scripts", "kaia_vuln_check.py"),
             os.path.join(workspace, "scripts", "kaia_restore_blocks.py"),
@@ -79,6 +81,8 @@ class TamperDetector:
             os.path.join(workspace, "scripts", "install_services.sh"),
             os.path.join(workspace, "scripts", "kaia-unlock.sh"),
             os.path.join(workspace, "scripts", "kaia-rotate-ledger.sh"),
+            # The gate imports the sensor's protocol from here.
+            os.path.join(workspace, "sensor", "kaia_sensor.py"),
         ]
 
         # Automatically cover new security modules instead of maintaining a
@@ -101,6 +105,8 @@ class TamperDetector:
         # actual production secret and all installed Kaia unit files.
         for path in (
             "/etc/kaia/secret.env",
+            "/etc/kaia/sensors.env",
+            "/etc/systemd/user/kaia-notify.service",
             "/etc/systemd/system/kaia-policy-gate.service",
             "/etc/systemd/system/kaia-lockdown.service",
             "/etc/systemd/system/kaia-restore-blocks.service",
@@ -509,7 +515,7 @@ class TamperDetector:
                 source="tamper_detector",
                 actor=filepath,
                 payload_hash=observed_state[:32],
-                disposition="blocked",
+                disposition="observed",
                 session_id="system_protection"
             )
         except Exception as e:

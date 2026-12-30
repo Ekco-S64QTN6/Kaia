@@ -29,6 +29,8 @@ EVENT_LEVELS: Dict[str, Tuple[str, str]] = {
     "honeypot_canary_read": ("critical", "a canary flag file was read"),
     "honeypot_file_access": ("critical", "a decoy file was opened"),
     "honeypot_port_trigger": ("critical", "a decoy port was contacted"),
+    "lan_honeypot_contact": ("critical", "something contacted a tripwire on the local network"),
+    "lan_device_first_seen": ("low", "a device this network had not shown before"),
     "honeypot_auto_block": ("high", "a decoy reader's peer was blocked"),
     "honeypot_auto_block_failed": ("critical", "a decoy reader's peer could NOT be blocked"),
     # Privilege.

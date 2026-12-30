@@ -90,12 +90,40 @@ drops included, and are ignored. Not seen: credentials overwritten in place with
 
 ## Outbound TCP observations
 
-The eBPF probe reads the requested IPv4 destination at entry to
-[`tcp_v4_connect`](https://github.com/torvalds/linux/blob/v6.18/net/ipv4/tcp_ipv4.c#L209-L241).
-The event records an attempt. A successful handshake requires separate evidence.
-The baseline learns process and port pairs and skips loopback. Old observations
-with unset destinations are unchanged. After upgrading, newly visible ports can
-produce first-seen alerts. IPv6 and UDP are outside this probe's coverage.
+The eBPF probes read the requested destination at entry to
+[`tcp_v4_connect`](https://github.com/torvalds/linux/blob/v6.18/net/ipv4/tcp_ipv4.c#L209-L241)
+and `tcp_v6_connect`. The event records an attempt. A successful handshake requires separate
+evidence. The baseline learns pairs of program and port and skips loopback. The program is the
+file that runs, not the name a thread gave itself. UDP is outside these probes' coverage.
+
+## Program starts
+
+`sched_process_exec` reports a program after the kernel has started it, with its parent. A name
+that a shell tried and did not find is not reported. Executables outside the package directories
+that were never seen before are `exec_first_seen` or `exec_unusual_location`.
+
+When the shape of what is learned changes, `exec_baseline.json` and `conn_baseline.json` start
+again: seven days of learning, during which nothing is reported as first seen.
+
+## Desktop notifications
+
+`kaia-notify.service` is a systemd **user** unit. It starts with the desktop session of every member
+of group `kaiacord` and shows critical events at once, high events gathered by the hour, a control
+that failed or works again (after two minutes, so that a deployment is quiet), and one line a day
+after noon. It reads the event database and control health, and opens no network connection.
+
+```bash
+systemctl --user status kaia-notify.service
+python3 -I /opt/kaia/scripts/kaia_notify.py --test      # what one looks like
+systemctl --user edit kaia-notify.service               # Environment=KAIA_NOTIFY_DAILY=0 or KAIA_NOTIFY_HIGH=0
+```
+
+What has been shown is kept in `~/.local/state/kaia/notify.json`. Without a desktop the critical
+events wait and are shown at the next login.
+
+## Network tripwires
+
+See [LAN_SENSOR.md](LAN_SENSOR.md).
 
 ## Installed-content attestation (alert only)
 
@@ -438,6 +466,14 @@ Blocks are refused for loopback, unspecified, multicast, broadcast and link-loca
 addresses, this host's own addresses, its gateways and its DNS resolvers: a `saddr` drop
 of any of them cuts the host off. Unblocking is never restricted. If an old ledger record
 blocks such an address, `kaia-restore-blocks` reports it as a failed restore at boot.
+
+A block for an address drops what it sends and what is sent to it. A block for one port
+covers that service of this host and is inbound only. The rule counts in the dashboards count
+blocks, so an address is one.
+
+To prove on the installed gate that blocking works, `sudo /opt/kaia/scripts/kaia_drill.py` has
+192.0.2.1 blocked and unblocked again and checks the firewall and the ledger after each step.
+That address is reserved for documentation. Both requests stay in the ledger, marked `drill`.
 
 nftables rules are runtime-only. `kaia-restore-blocks.service` reconstructs the
 currently active Kaia-managed blocks from the audit ledger before the Policy Gate

@@ -80,6 +80,13 @@ tests=(
   tests/test_hud_desktop_app.py
   tests/test_hud_network_radar.py
   tests/test_reset_history.py
+  tests/test_probe_events.py
+  tests/test_decoy_event_wording.py
+  tests/test_dashboard_readings.py
+  tests/test_document_index.py
+  tests/test_lan_sensors.py
+  tests/test_notify.py
+  tests/test_readonly_db.py
   tests/test_ci_covers_all_tests.py
 )
 
