@@ -5,7 +5,7 @@ chain policies (`policy drop;`) as rules and the host firewall's rules as Kaia's
 blocks. Kaia had 0 block rules.
 """
 
-from security.firewall_state import drop_rule_counts, kaia_block_rule_count
+from security.firewall_state import drop_rule_counts, kaia_block_rule_count, kaia_blocked_addresses
 
 # Shape of the host's /etc/nftables.conf ruleset (2026-11-09), plus a Kaia block.
 HOST = """table inet filter {
@@ -48,6 +48,11 @@ def test_policies_are_not_rules_and_chains_are_classified_by_hook():
 def test_kaia_blocks_are_counted_separately():
     assert kaia_block_rule_count(HOST) == 0
     assert kaia_block_rule_count(HOST + KAIA) == 2
+
+
+def test_blocked_addresses_are_read_from_kaias_own_table():
+    assert kaia_blocked_addresses(HOST) == set()        # the host firewall's drops are not Kaia's
+    assert kaia_blocked_addresses(HOST + KAIA) == {"203.0.113.9", "2001:db8::5"}
 
 
 def test_dashboards_use_the_shared_parser_and_honest_labels():
