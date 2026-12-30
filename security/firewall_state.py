@@ -73,24 +73,43 @@ def lockdown_state_from_ruleset(success: bool, ruleset: str) -> str:
     return "inactive"
 
 
+def _kaia_block_rules(ruleset: str) -> list:
+    """The drop/reject rules (not chain policies) of `table inet kaia_block`."""
+    rules, depth, inside = [], 0, False
+    for line in (ruleset or "").splitlines():
+        if not inside and KAIA_BLOCK_TABLE_RE.match(line):
+            inside, depth = True, 0
+        if inside:
+            depth += line.count("{") - line.count("}")
+            if re.search(r"\b(drop|reject)\b", line) and "policy" not in line:
+                rules.append(line)
+            if depth <= 0 and "}" in line:
+                inside = False
+    return rules
+
+
 def kaia_block_rule_count(ruleset: str) -> int:
     """Blocks in `table inet kaia_block`.
 
     An address blocked both ways has an inbound and an outbound rule; the
     outbound one (``daddr``) is the same block and is not counted again.
     """
-    count, depth, inside = 0, 0, False
-    for line in (ruleset or "").splitlines():
-        if not inside and KAIA_BLOCK_TABLE_RE.match(line):
-            inside, depth = True, 0
-        if inside:
-            depth += line.count("{") - line.count("}")
-            if (re.search(r"\b(drop|reject)\b", line) and "policy" not in line
-                    and not re.search(r"\bdaddr\b", line)):
-                count += 1
-            if depth <= 0 and "}" in line:
-                inside = False
-    return count
+    return sum(not re.search(r"\bdaddr\b", rule) for rule in _kaia_block_rules(ruleset))
+
+
+def plain_address(text: str) -> str:
+    """One spelling per address or network, so a request and a rule can be compared."""
+    try:
+        network = ipaddress.ip_network(str(text).strip(), strict=False)
+    except ValueError:
+        return str(text)
+    return str(network.network_address if network.num_addresses == 1 else network)
+
+
+def kaia_blocked_addresses(ruleset: str) -> set:
+    """The addresses `table inet kaia_block` drops right now."""
+    found = (re.search(r"\b[sd]addr\s+([0-9A-Fa-f:.]+(?:/\d+)?)", rule) for rule in _kaia_block_rules(ruleset))
+    return {plain_address(match.group(1)) for match in found if match}
 
 
 _HOOK = re.compile(r"\bhook\s+(input|forward|output)\b")

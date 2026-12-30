@@ -34,6 +34,8 @@ the attacks of 2026: the poisoned AUR packages with their eBPF rootkit, VoidLink
 
 **What was wrong**
 
+- **An address that was blocked and released again stayed on the radar as BLOCKED for a day**, the deploy's
+  own test address among them. The list now shows only what the live firewall drops.
 - **A sudoers rule for a user number (`#1001 ALL=…`) was skipped as a comment.** It is a live rule.
   `!authenticate`, includes from elsewhere, a second uid 0 written `00`, empty passwords and more
   root-equivalent groups are recognised too.

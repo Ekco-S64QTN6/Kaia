@@ -8,6 +8,7 @@ snapshot-based rendering architecture with strict thread-ownership boundaries.
 """
 
 import curses
+import itertools
 import time
 import sys
 import os
@@ -637,14 +638,20 @@ def _get_honeypot_trigger_summary(conn) -> tuple:
     return total_triggers, last_actor, last_timestamp
 
 
-def _recent_block_ips(conn, since: str) -> List[Tuple[str, str]]:
-    """Five distinct recent block targets with the time of the newest block."""
+def _recent_block_ips(conn, since: str, in_force=None) -> List[Tuple[str, str]]:
+    """Five distinct recent block targets with the time of the newest block.
+
+    ``in_force`` holds the addresses the live firewall drops: one that was blocked
+    and released again is history, not a block. None: the firewall could not be read.
+    """
     rows = conn.execute("""
         SELECT actor, MAX(timestamp) FROM security_events
         WHERE type = 'block_ip' AND disposition = 'approved' AND timestamp >= ?
-        GROUP BY actor ORDER BY MAX(timestamp) DESC, actor LIMIT 5
+        GROUP BY actor ORDER BY MAX(timestamp) DESC, actor
     """, (since,))
-    return [(row[0], row[1]) for row in rows]
+    current = ((row[0], row[1]) for row in rows
+               if in_force is None or firewall_state.plain_address(row[0]) in in_force)
+    return list(itertools.islice(current, 5))
 
 
 class Collector(threading.Thread):
@@ -700,15 +707,16 @@ class ThreatIntelCollector(Collector):
             return dict(self._data)
             
     def _get_nft_counts(self):
-        """(host drop-rule counts per hook, Kaia's own block rules, gate offline?)."""
+        """(host drop-rule counts per hook, Kaia's own block rules, addresses they drop, gate offline?)."""
         success, stdout = query_ruleset()
         if not success:
-            return {}, None, True          # unknown is not zero
-        return firewall_state.drop_rule_counts(stdout), firewall_state.kaia_block_rule_count(stdout), False
+            return {}, None, None, True          # unknown is not zero
+        return (firewall_state.drop_rule_counts(stdout), firewall_state.kaia_block_rule_count(stdout),
+                firewall_state.kaia_blocked_addresses(stdout), False)
 
     def collect(self) -> None:
         from security import threat_intel
-        counts, kaia_blocks, gate_offline = self._get_nft_counts()
+        counts, kaia_blocks, in_force, gate_offline = self._get_nft_counts()
         
         # Additional connection ping check checking both paths
         socket_paths = []
@@ -739,7 +747,7 @@ class ThreatIntelCollector(Collector):
             try:
                 threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
                 with read_only_db(config.SECURITY_DB_PATH) as conn:
-                    unique_ips = _recent_block_ips(conn, threshold)
+                    unique_ips = _recent_block_ips(conn, threshold, in_force)
 
                 for ip, blocked_at in unique_ips:
                     rep = threat_intel.get_ip_reputation(ip)
