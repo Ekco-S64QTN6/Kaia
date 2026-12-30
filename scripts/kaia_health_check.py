@@ -36,7 +36,7 @@ DEFAULT_PATH = os.path.join(os.environ.get("KAIA_STATE_DIR", "/var/lib/kaia"), c
 # with a successful result, which is fine. What matters is that it is enabled
 # (it will run at boot) and that its last run did not fail (blocks were lost).
 UNITS = {
-    "kaia-policy-gate.service": {"active_states": ("active",), "must_exist": True},
+    "kaia-policy-gate.service": {"active_states": ("active",), "sub_state": "running", "must_exist": True},
     "kaia-restore-blocks.service": {"active_states": ("active", "inactive"), "must_exist": False,
                                     "must_be_enabled": True},
     # Daily oneshot: inactive between runs; a failed result means a privileged
@@ -74,11 +74,18 @@ def unit_states(units=UNITS, runner=subprocess.run) -> list:
         elif load == "not-found":
             state = "failed" if expect["must_exist"] else "off"
             detail = "unit not installed"
-        elif active == "failed" or result not in ("", "success"):
+        elif load != "loaded" or not active or not sub or not result:
+            state, detail = "failed", f"incomplete or unusable systemd status (load {load or 'unknown'}): {detail}"
+        elif active == "failed" or result != "success":
             state = "failed"
-        elif expect.get("must_be_enabled") and props.get("UnitFileState", "enabled") != "enabled":
+        elif expect.get("sub_state") and sub != expect["sub_state"]:
+            state = "failed"
+        elif expect.get("must_be_enabled") and props.get("UnitFileState") != "enabled":
             state = "degraded"
-            detail += f"; not enabled ({props.get('UnitFileState')}): it will not run at boot"
+            if props.get("UnitFileState"):
+                detail += f"; not enabled ({props['UnitFileState']}): it will not run at boot"
+            else:
+                detail += "; cannot confirm it is enabled at boot"
         elif active in expect["active_states"]:
             state = "active"
         else:

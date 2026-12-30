@@ -29,6 +29,7 @@ import logging
 import math
 import os
 import stat
+import tempfile
 import threading
 import time
 from typing import Callable, Dict, Optional
@@ -143,30 +144,26 @@ def write_snapshot(path: str, snapshot: dict, max_bytes: Optional[int] = None) -
     Group=kaiacord, so new files carry that group).
     """
     directory = os.path.dirname(path) or "."
-    tmp = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.tmp")
-    data = json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    data = json.dumps(snapshot, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
     if len(data) > (MAX_FILE_BYTES if max_bytes is None else max_bytes):
         raise ValueError("snapshot exceeds size limit")
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
     try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(tmp, flags, 0o640)
-    try:
-        os.fchmod(fd, 0o640)
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            view = view[n:]
-    finally:
-        os.close(fd)
-    try:
+        try:
+            os.fchmod(fd, 0o640)
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError("snapshot write made no progress")
+                view = view[n:]
+        finally:
+            os.close(fd)
         os.replace(tmp, path)
     except Exception:
         try:
             os.unlink(tmp)
-        except OSError:
+        except FileNotFoundError:
             pass
         raise
 
@@ -210,17 +207,17 @@ class HealthPublisher:
 
 # --- reading and evaluation (shared by the HUD and the checker) ---
 
-def read_snapshot(path: str) -> dict:
+def _read_document(path: str, max_bytes: int) -> dict:
     """Read the published file without following symlinks, size-bounded."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError("control health file is not a regular file")
-        if st.st_size > MAX_FILE_BYTES:
-            raise ValueError("control health file is too large")
+            raise ValueError("snapshot is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError("snapshot is too large")
         chunks = []
-        remaining = MAX_FILE_BYTES + 1
+        remaining = max_bytes + 1
         while remaining > 0:
             chunk = os.read(fd, min(65536, remaining))
             if not chunk:
@@ -230,10 +227,17 @@ def read_snapshot(path: str) -> dict:
     finally:
         os.close(fd)
     raw = b"".join(chunks)
-    if len(raw) > MAX_FILE_BYTES:
-        raise ValueError("control health file is too large")
+    if len(raw) > max_bytes:
+        raise ValueError("snapshot is too large")
     snapshot = json.loads(raw.decode("utf-8"))
-    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("controls"), dict):
+    if not isinstance(snapshot, dict):
+        raise ValueError("expected a snapshot object")
+    return snapshot
+
+
+def read_snapshot(path: str) -> dict:
+    snapshot = _read_document(path, MAX_FILE_BYTES)
+    if not isinstance(snapshot.get("controls"), dict):
         raise ValueError("control health file has no controls")
     return snapshot
 
@@ -246,6 +250,18 @@ def _num(value) -> Optional[float]:
     except OverflowError:
         return None
     return value if math.isfinite(value) else None
+
+
+def read_live_document(path: str, now: float, max_age: float, max_bytes: int) -> Optional[dict]:
+    """Read a bounded firewall or telemetry snapshot, treating any fault as unavailable."""
+    try:
+        doc = _read_document(path, max_bytes)
+    except (OSError, ValueError, RecursionError):
+        return None
+    written = _num(doc.get("written_at"))
+    if written is None or not -5 <= now - written <= max_age:
+        return None
+    return doc
 
 
 def evaluate(snapshot: Optional[dict], now: float, error: str = "",

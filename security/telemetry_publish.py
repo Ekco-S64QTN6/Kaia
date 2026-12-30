@@ -13,13 +13,12 @@ Importable without ``core.config``.
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import stat
 import threading
 import time
 from typing import Optional
+
+from security.control_health import read_live_document, write_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +44,6 @@ class TelemetryPublisher:
         self._failing = False
 
     def publish_once(self, now: Optional[float] = None) -> None:
-        from security.control_health import write_snapshot
         doc = {"written_at": time.time() if now is None else now,
                "live": bool(getattr(self.engine, "bpf", None))}
         for key, getter in STREAMS.items():
@@ -82,28 +80,13 @@ class PublishedTelemetry:
 
     def _doc(self) -> Optional[dict]:
         now = self._clock()
-        if self._cache_at >= 0 and now - self._cache_at < 1.0:
-            return self._cache
-        self._cache_at, self._cache = now, None
-        try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-        except OSError:
-            return None
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
-                return None
-            raw = os.read(fd, MAX_BYTES + 1)
-        finally:
-            os.close(fd)
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            return None
-        written = doc.get("written_at") if isinstance(doc, dict) else None
-        if isinstance(written, bool) or not isinstance(written, (int, float)) or not -5 <= now - written <= self.max_age:
-            return None
-        self._cache = doc
+        if 0 <= now - self._cache_at < 1.0 and self._cache_at >= 0:
+            if self._cache is None or now - self._cache["written_at"] <= self.max_age:
+                return self._cache
+        doc = read_live_document(self.path, now, self.max_age, MAX_BYTES)
+        if doc is not None and not isinstance(doc.get("live"), bool):
+            doc = None
+        self._cache_at, self._cache = now, doc
         return doc
 
     @property
@@ -115,7 +98,9 @@ class PublishedTelemetry:
     def _stream(self, key: str, n: int) -> list:
         doc = self._doc()
         items = doc.get(key) if doc else None
-        return [e for e in items if isinstance(e, dict)][-n:] if isinstance(items, list) else []
+        if not isinstance(items, list) or type(n) is not int or n <= 0:
+            return []
+        return [e for e in items[-min(n, PER_STREAM):] if isinstance(e, dict)]
 
     def get_recent_execs(self, n=20):
         return self._stream("execs", n)

@@ -209,7 +209,7 @@ class FakeSystemctl:
 
 HEALTHY_UNITS = {
     "kaia-policy-gate.service": "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n",
-    "kaia-restore-blocks.service": "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\n",
+    "kaia-restore-blocks.service": "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nUnitFileState=enabled\n",
 }
 
 
@@ -460,3 +460,42 @@ def test_malformed_time_fails_with_serializable_diagnostic(tmp_path, bad_timesta
     report = _checker().run(path, check_units=False, now=1001)
     assert report["exit_status"] == 2 and report["problem"]
     json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize("state", [[], {}, 42, None])
+def test_bad_state_never_crashes_the_independent_checker(tmp_path, state):
+    path = _published(tmp_path, {"broken": {"state": state}})
+    assert _checker().run(path, check_units=False, now=1001)["exit_status"] == 2
+
+
+def test_interrupted_snapshot_publish_cleans_up_and_preserves_old_state(tmp_path, monkeypatch):
+    path = tmp_path / "health.json"
+    path.write_text("last successful publish")
+    def disk_full(*args):
+        raise OSError("full")
+
+    monkeypatch.setattr(os, "write", disk_full)
+    with pytest.raises(OSError):
+        control_health.write_snapshot(str(path), {"state": "active"})
+    assert list(tmp_path.iterdir()) == [path] and path.read_text() == "last successful publish"
+
+
+@pytest.mark.parametrize("props", [
+    "ActiveState=active\nSubState=running\nResult=success",
+    "LoadState=error\nActiveState=active\nSubState=running\nResult=success",
+    "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success",
+    "LoadState=loaded\nActiveState=active\nSubState=running",
+])
+def test_uncertain_gate_status_is_not_healthy(props):
+    units = dict(HEALTHY_UNITS, **{"kaia-policy-gate.service": props})
+    results = _checker().unit_states(runner=FakeSystemctl(units))
+    assert results[0]["state"] == "failed"
+
+
+def test_restore_enablement_is_not_inferred_from_missing_data():
+    units = dict(HEALTHY_UNITS)
+    name = "kaia-restore-blocks.service"
+    units[name] = units[name].replace("UnitFileState=enabled\n", "")
+    restore = next(item for item in _checker().unit_states(runner=FakeSystemctl(units))
+                   if item["name"] == name)
+    assert restore["state"] == "degraded" and "cannot confirm" in restore["detail"]
