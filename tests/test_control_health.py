@@ -332,12 +332,16 @@ def _report_capture(monkeypatch):
 def test_honeypot_health_counts_what_is_really_watched(monkeypatch):
     from security.honeypot import HoneypotCoordinator
     seen = _report_capture(monkeypatch)
-    fake = types.SimpleNamespace(decoys={"a": "", "b": "", "c": ""}, canary_paths=["f", "r"])
+    fake = types.SimpleNamespace(decoys={"a": "", "b": "", "c": ""}, canary_paths=["f", "r"],
+                                 _watched=dict.fromkeys("abcfr", (1, 2)))
     ebpf = types.SimpleNamespace(bpf=object())
     HoneypotCoordinator._report_health(fake, ebpf, ["a", "b", "f", "r"], 4)
     assert seen["honeypot"][0] == "degraded" and "4 of 5" in seen["honeypot"][1]
     HoneypotCoordinator._report_health(fake, ebpf, ["a", "b", "c", "f", "r"], 5)
     assert seen["honeypot"][0] == "active"
+    fake._watched["f"] = None
+    HoneypotCoordinator._report_health(fake, ebpf, ["a", "b", "c", "f", "r"], 5)
+    assert seen["honeypot"][0] == "degraded" and "no longer watched: f" in seen["honeypot"][1]
     HoneypotCoordinator._report_health(fake, types.SimpleNamespace(bpf=None), ["a"], None)
     assert seen["honeypot"][0] == "failed" and "eBPF not loaded" in seen["honeypot"][1]
 
@@ -427,6 +431,7 @@ def test_every_gate_control_starts_failed_and_reports_for_itself():
     assert gate.index("control_health.GATE_CONTROLS") < gate.index("security.db.initialize_db()\n")
     sources = "".join((ROOT / "security" / p).read_text() for p in os.listdir(ROOT / "security") if p.endswith(".py"))
     reported = set(re.findall(r'control_health\.report\(\s*"(\w+)"', sources))
+    reported |= set(re.findall(r'^    NAME = "(\w+)"$', sources, re.M))      # report(self.NAME, ...)
     assert set(control_health.GATE_CONTROLS) <= reported
     assert "health_publisher.start(publish_now=False)" in gate
 

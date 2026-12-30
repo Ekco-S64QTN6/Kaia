@@ -529,7 +529,8 @@ class HostExecutor:
         if os.path.dirname(script_path) != home:
             return False, "", f"Script path escapes the home directory: {script_path}"
         if not os.path.exists(script_path):
-            return False, "", f"Script not found at: {script_path}"
+            hidden = " (the installed gate sees no home directories, see docs/OPERATIONS.md)" if not os.listdir(home) else ""
+            return False, "", f"Script not found at: {script_path}{hidden}"
         
         workspace_abs = os.path.abspath(config.WORKSPACE_DIR)
 

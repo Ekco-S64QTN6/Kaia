@@ -38,6 +38,11 @@ tests=(
   tests/test_canary_flags.py
   tests/test_baseline_diff_survives_pipefail.py
   tests/test_ui_visual_widgets.py
+  tests/test_persistence_watch.py
+  tests/test_kernel_watch.py
+  tests/test_watch_repairs.py
+  tests/test_recipe_check.py
+  tests/test_unknown_is_not_zero.py
   tests/test_web_bridge.py
   tests/test_web_bridge_guards.py
   tests/test_tier5_security.py

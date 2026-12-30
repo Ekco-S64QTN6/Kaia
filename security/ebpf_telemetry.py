@@ -1,7 +1,6 @@
 import os
 import re
 import stat
-import sys
 import time
 import socket
 import struct
@@ -21,7 +20,7 @@ LAST_PEER_MAX_ENTRIES = 2048
 # Order matches the count_drop() indexes in bpf_text.
 RINGBUF_STREAMS = (
     "exec_events", "tcp_connect_events", "tcp_retransmit_events", "privilege_events",
-    "openat2_events", "honeypot_events", "delete_events",
+    "openat2_events", "honeypot_events", "delete_events", "kernel_events",
 )
 RINGBUF_DROP_REPORT_INTERVAL = 30.0
 
@@ -33,6 +32,107 @@ def _text(raw) -> str:
 
 def _is_loopback(address: str) -> bool:
     return address.startswith("127.") or address == "::1"
+
+
+# What telemetry_sanitizer.py lets through in a path, plus what real names use.
+_ODD_BYTE = re.compile(rb"[^A-Za-z0-9_./+:@,=~%#-]")
+
+
+def exact_text(raw) -> str:
+    """A name from the kernel, unmistakable: any other byte is shown as \\xNN.
+
+    The sanitizer drops the characters it does not allow, which is right for
+    display and wrong for judging: "/usr/bin/l\x01s" became the well-known
+    "/usr/bin/ls", and g++ became g. What the baselines learn and compare must
+    differ whenever the names differ.
+    """
+    data = bytes(raw).split(b"\0", 1)[0]
+    return _ODD_BYTE.sub(lambda m: b"\\x%02x" % m.group()[0], data).decode("ascii")
+
+
+# Layout of exec_event_t.dir in bpf_text.
+DIR_PARTS, DIR_PART_LEN, DIR_CUT = 8, 40, 0x100
+DIR_NONE, DIR_CWD, DIR_EXE = 0, 1, 2
+
+
+class MountTable:
+    """Where a (device, path inside that file system) sits in this computer's tree.
+
+    The kernel probe can only walk up to the top of a file system. pid 1's mount
+    table says where that top is mounted, and which part of it (btrfs
+    subvolumes, bind mounts). The gate's own table would not do: its /home is empty.
+    """
+
+    REFRESH = 30.0
+
+    def __init__(self, path: str = "/proc/1/mountinfo", clock=time.monotonic):
+        self._path, self._clock = path, clock
+        self._mounts, self._read_at = {}, -1e18
+
+    def _load(self) -> None:
+        self._read_at = self._clock()
+        mounts = {}
+        try:
+            with open(self._path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    fields = line.split()
+                    major, minor = fields[2].split(":")
+                    root, point = (re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x) for x in fields[3:5])
+                    mounts.setdefault((int(major) << 20) | int(minor), []).append((root, point))
+        except (OSError, ValueError, IndexError) as e:
+            if self._mounts:
+                logger.warning("Could not read the mount table again: %s", e)
+            return
+        self._mounts = mounts
+
+    def locate(self, dev: int, inside: str):
+        """The absolute path, or None when this device is mounted nowhere here (a container)."""
+        if dev not in self._mounts or self._clock() - self._read_at > self.REFRESH:
+            if self._clock() - self._read_at > 1.0:
+                self._load()
+        best = None
+        for root, point in self._mounts.get(dev, ()):
+            top = root.rstrip("/")
+            if inside == top or inside.startswith(top + "/") or not top:
+                if best is None or (len(top), -len(point)) > (len(best[0]), -len(best[1])):
+                    best = (top, point)
+        if best is None:
+            return None
+        return (best[1].rstrip("/") + inside[len(best[0]):]) or "/"
+
+
+def program_path(filename: str, dir_kind: int, parts: list, cut: bool, dev: int, mounts) -> str:
+    """The path of a started program that means the same thing everywhere.
+
+    ``./run`` says nothing: once one had been seen, every other ``./run`` counted
+    as known. The probe adds the working directory (or, for /proc/self/exe and
+    /dev/fd/N, the file itself). What cannot be placed keeps its last directories
+    after "..." and is never taken for a system path.
+    """
+    if dir_kind not in (DIR_CWD, DIR_EXE):
+        return filename
+    inside = "/" + "/".join(reversed(parts))
+    place = None if cut else mounts.locate(dev, inside)
+    if place is None:
+        place = ".../" + "/".join(reversed(parts)) if parts else "..."
+    if dir_kind == DIR_EXE:
+        return place
+    joined = os.path.normpath(place + "/" + filename)
+    return joined if joined.startswith(("/", "...")) else ".../" + joined.lstrip("./")
+
+
+def loaded_modules(path: str = "/proc/modules") -> list:
+    """Names of the kernel modules loaded now."""
+    try:
+        with open(path, encoding="ascii", errors="replace") as f:
+            return [line.split(" ", 1)[0] for line in f if line.strip()]
+    except OSError as e:
+        logger.warning("Cannot list the loaded kernel modules: %s", e)
+        return []
+
+
+# kernel_event_t.kind in bpf_text.
+KERNEL_MODULE, KERNEL_BPF, KERNEL_IO_URING, KERNEL_LISTEN = 1, 2, 3, 4
 
 
 def ancestry(pid: int, proc_root: str = "/proc", depth: int = 5) -> list:
@@ -137,6 +237,9 @@ bpf_text = """
 // struct cred / kuid_t and struct linux_binprm, for the commit_creds probe.
 #include <linux/cred.h>
 #include <linux/binfmts.h>
+// Where a program was started from, for the exec probe.
+#include <linux/fs_struct.h>
+#include <linux/dcache.h>
 
 // Events travel through BPF ring buffers: one buffer per stream shared by all
 // CPUs, charged to the memory cgroup rather than RLIMIT_MEMLOCK. The old
@@ -144,7 +247,7 @@ bpf_text = """
 // exec/unlink burst (package builds, pip installs) and BCC only printed an
 // anonymous "Possibly lost N samples". A full ring now increments a per-stream
 // counter that Python reports by name. Index order = RINGBUF_STREAMS in Python.
-BPF_PERCPU_ARRAY(ringbuf_drops, u64, 7);
+BPF_PERCPU_ARRAY(ringbuf_drops, u64, 8);
 
 static __always_inline void count_drop(u32 stream) {
     u64 *n = ringbuf_drops.lookup(&stream);
@@ -191,13 +294,50 @@ static __always_inline void read_parent(struct task_struct *task, u32 *pid, char
     bpf_probe_read_kernel_str(comm, 16, &parent->comm);
 }
 
+// A directory entry and the ones above it, innermost first, up to the top of its
+// file system. Returns how many were read, plus DIR_CUT when there were more.
+#define DIR_PARTS 8
+#define DIR_PART_LEN 40
+#define DIR_CUT 0x100
+static __always_inline u32 read_dir(struct dentry *entry, char *parts, u32 *dev) {
+    struct super_block *sb = NULL;
+    bpf_probe_read_kernel(&sb, sizeof(sb), &entry->d_sb);
+    if (sb) {
+        bpf_probe_read_kernel(dev, sizeof(*dev), &sb->s_dev);
+    }
+    #pragma unroll
+    for (int i = 0; i < DIR_PARTS; i++) {
+        struct dentry *up = NULL;
+        const unsigned char *name = NULL;
+        bpf_probe_read_kernel(&up, sizeof(up), &entry->d_parent);
+        if (!up || up == entry) {
+            return i;
+        }
+        bpf_probe_read_kernel(&name, sizeof(name), &entry->d_name.name);
+        bpf_probe_read_kernel_str(parts + i * DIR_PART_LEN, DIR_PART_LEN, name);
+        entry = up;
+    }
+    return DIR_PARTS | DIR_CUT;
+}
+
+// What dir holds: nothing (the path given was absolute), the working directory
+// (it was relative), or the running file itself (it was /proc/self/... or /dev/fd/N).
+#define DIR_NONE 0
+#define DIR_CWD 1
+#define DIR_EXE 2
 struct exec_event_t {
     u32 pid;
     u32 uid;
     u32 ppid;
+    u32 exe_links;   // 0: the running file has no name on any disk (memfd, or deleted)
+    u32 dir_kind;
+    u32 dir_count;
+    u32 dir_dev;
     char comm[16];
     char pcomm[16];
+    char exe_name[64];
     char filename[256];
+    u8 dir[DIR_PARTS * DIR_PART_LEN];  // not char: Python would stop at the first name
 };
 BPF_RINGBUF_OUTPUT(exec_events, 256);  // 1024 KiB, shared by all CPUs
 
@@ -215,8 +355,11 @@ BPF_RINGBUF_OUTPUT(tcp_connect_events, 64);  // 256 KiB, shared by all CPUs
 struct tcp_retransmit_event_t {
     u32 saddr;
     u32 daddr;
+    u8 saddr6[16];
+    u8 daddr6[16];
     u16 sport;
     u16 dport;
+    u16 is_v6;
     u8 state;
 };
 BPF_RINGBUF_OUTPUT(tcp_retransmit_events, 16);  // 64 KiB, shared by all CPUs
@@ -272,6 +415,27 @@ struct delete_event_t {
 };
 BPF_RINGBUF_OUTPUT(delete_events, 256);  // 1024 KiB, shared by all CPUs
 
+// Rare things that only the kernel sees done, whoever does them. Kernel code: a
+// module, or a BPF program (which is what this telemetry is, and what a modern
+// rootkit is). io_uring: file work that never passes the syscalls watched above.
+// Listening: a door opened to the network.
+#define KERNEL_MODULE 1
+#define KERNEL_BPF 2
+#define KERNEL_IO_URING 3
+#define KERNEL_LISTEN 4
+struct kernel_event_t {
+    u32 pid;
+    u32 uid;
+    u32 kind;
+    u32 value;       // module: taint flags; BPF: program type; listen: port
+    u32 is_v6;
+    char comm[16];
+    char program[PROGRAM_LEN];
+    char name[64];   // module only
+    u8 addr[16];     // listen only
+};
+BPF_RINGBUF_OUTPUT(kernel_events, 16);  // 64 KiB, shared by all CPUs
+
 struct honeypot_key_t {
     char path[256];
 };
@@ -313,16 +477,59 @@ int probe_security_file_open(struct pt_regs *ctx, struct file *file) {
 // file planted at one of those paths later would have gone unreported.
 // This tracepoint fires only once an exec has succeeded, and covers execveat.
 TRACEPOINT_PROBE(sched, sched_process_exec) {
-    struct exec_event_t data = {};
-    data.pid = bpf_get_current_pid_tgid() >> 32;
-    data.uid = bpf_get_current_uid_gid();
-    bpf_get_current_comm(&data.comm, sizeof(data.comm));
-    read_parent((struct task_struct *)bpf_get_current_task(), &data.ppid, data.pcomm);
-    u32 name_offset = args->data_loc_filename & 0xFFFF;
-    bpf_probe_read_kernel_str(&data.filename, sizeof(data.filename), (char *)args + name_offset);
-    if (exec_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
+    // Reserved in the buffer: this event is larger than the 512-byte BPF stack.
+    struct exec_event_t *data = exec_events.ringbuf_reserve(sizeof(struct exec_event_t));
+    if (!data) {
         count_drop(0);  // exec_events
+        return 0;
     }
+    __builtin_memset(data, 0, sizeof(*data));
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    data->pid = bpf_get_current_pid_tgid() >> 32;
+    data->uid = bpf_get_current_uid_gid();
+    bpf_get_current_comm(&data->comm, sizeof(data->comm));
+    read_parent(task, &data->ppid, data->pcomm);
+    u32 name_offset = args->data_loc_filename & 0xFFFF;
+    bpf_probe_read_kernel_str(&data->filename, sizeof(data->filename), (char *)args + name_offset);
+
+    data->exe_links = 1;
+    struct mm_struct *mm = NULL;
+    struct file *exe = NULL;
+    struct dentry *entry = NULL;
+    bpf_probe_read_kernel(&mm, sizeof(mm), &task->mm);
+    if (mm) {
+        bpf_probe_read_kernel(&exe, sizeof(exe), &mm->exe_file);
+    }
+    if (exe) {
+        struct inode *inode = NULL;
+        const unsigned char *name = NULL;
+        bpf_probe_read_kernel(&inode, sizeof(inode), &exe->f_inode);
+        if (inode) {
+            bpf_probe_read_kernel(&data->exe_links, sizeof(data->exe_links), &inode->i_nlink);
+        }
+        bpf_probe_read_kernel(&entry, sizeof(entry), &exe->f_path.dentry);
+        if (entry) {
+            bpf_probe_read_kernel(&name, sizeof(name), &entry->d_name.name);
+            bpf_probe_read_kernel_str(&data->exe_name, sizeof(data->exe_name), name);
+        }
+    }
+    char *f = data->filename;
+    if (f[0] != '/') {
+        struct fs_struct *fs = NULL;
+        entry = NULL;
+        bpf_probe_read_kernel(&fs, sizeof(fs), &task->fs);
+        if (fs) {
+            bpf_probe_read_kernel(&entry, sizeof(entry), &fs->pwd.dentry);
+        }
+        data->dir_kind = DIR_CWD;
+    } else if ((f[1] == 'p' && f[2] == 'r' && f[3] == 'o' && f[4] == 'c' && f[5] == '/') ||
+               (f[1] == 'd' && f[2] == 'e' && f[3] == 'v' && f[4] == '/' && f[5] == 'f')) {
+        data->dir_kind = DIR_EXE;
+    }
+    if (data->dir_kind != DIR_NONE && entry) {
+        data->dir_count = read_dir(entry, (char *)data->dir, &data->dir_dev);
+    }
+    exec_events.ringbuf_submit(data, 0);
     return 0;
 }
 
@@ -379,22 +586,21 @@ int probe_tcp_v6_connect(struct pt_regs *ctx, struct sock *sk,
 
 int probe_tcp_retransmit_skb(struct pt_regs *ctx, struct sock *sk, struct sk_buff *skb) {
     struct tcp_retransmit_event_t data = {};
-    u32 saddr = 0, daddr = 0;
-    u16 sport = 0, dport = 0;
-    u8 state = 0;
-    
-    bpf_probe_read_kernel(&saddr, sizeof(saddr), &sk->__sk_common.skc_rcv_saddr);
-    bpf_probe_read_kernel(&daddr, sizeof(daddr), &sk->__sk_common.skc_daddr);
-    bpf_probe_read_kernel(&sport, sizeof(sport), &sk->__sk_common.skc_num);
+    u16 family = 0, dport = 0;
+    bpf_probe_read_kernel(&family, sizeof(family), &sk->__sk_common.skc_family);
+    if (family == AF_INET6) {
+        // The IPv4 fields of an IPv6 socket hold a made-up 127.x address.
+        data.is_v6 = 1;
+        bpf_probe_read_kernel(&data.saddr6, sizeof(data.saddr6), &sk->__sk_common.skc_v6_rcv_saddr);
+        bpf_probe_read_kernel(&data.daddr6, sizeof(data.daddr6), &sk->__sk_common.skc_v6_daddr);
+    } else {
+        bpf_probe_read_kernel(&data.saddr, sizeof(data.saddr), &sk->__sk_common.skc_rcv_saddr);
+        bpf_probe_read_kernel(&data.daddr, sizeof(data.daddr), &sk->__sk_common.skc_daddr);
+    }
+    bpf_probe_read_kernel(&data.sport, sizeof(data.sport), &sk->__sk_common.skc_num);
     bpf_probe_read_kernel(&dport, sizeof(dport), &sk->__sk_common.skc_dport);
-    bpf_probe_read_kernel(&state, sizeof(state), &sk->sk_state);
-    
-    data.saddr = saddr;
-    data.daddr = daddr;
-    data.sport = sport;
+    bpf_probe_read_kernel(&data.state, sizeof(data.state), (void *)&sk->sk_state);
     data.dport = bpf_ntohs(dport);
-    data.state = state;
-    
     if (tcp_retransmit_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
         count_drop(2);  // tcp_retransmit_events
     }
@@ -522,14 +728,85 @@ TRACEPOINT_PROBE(syscalls, sys_enter_openat2) {
     return 0;
 }
 
-TRACEPOINT_PROBE(syscalls, sys_enter_unlinkat) {
+static __always_inline int note_delete(void *ctx, const char *pathname) {
     struct delete_event_t data = {};
     data.pid = bpf_get_current_pid_tgid() >> 32;
     bpf_get_current_comm(&data.comm, sizeof(data.comm));
     read_program((struct task_struct *)bpf_get_current_task(), data.program);
-    bpf_probe_read_user_str(&data.filename, sizeof(data.filename), args->pathname);
+    bpf_probe_read_user_str(&data.filename, sizeof(data.filename), pathname);
     if (delete_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
         count_drop(6);  // delete_events
+    }
+    return 0;
+}
+
+// rm and git use unlinkat; Python's os.unlink, Rust's fs::remove_file and most
+// compiled C use unlink.
+TRACEPOINT_PROBE(syscalls, sys_enter_unlinkat) {
+    return note_delete(args, args->pathname);
+}
+
+TRACEPOINT_PROBE(syscalls, sys_enter_unlink) {
+    return note_delete(args, args->pathname);
+}
+
+static __always_inline void who(struct kernel_event_t *data, u32 kind) {
+    data->kind = kind;
+    data->pid = bpf_get_current_pid_tgid() >> 32;
+    data->uid = bpf_get_current_uid_gid();
+    bpf_get_current_comm(&data->comm, sizeof(data->comm));
+    read_program((struct task_struct *)bpf_get_current_task(), data->program);
+}
+
+TRACEPOINT_PROBE(module, module_load) {
+    struct kernel_event_t data = {};
+    who(&data, KERNEL_MODULE);
+    data.value = args->taints;
+    u32 name_offset = args->data_loc_name & 0xFFFF;
+    bpf_probe_read_kernel_str(&data.name, sizeof(data.name), (char *)args + name_offset);
+    if (kernel_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
+        count_drop(7);  // kernel_events
+    }
+    return 0;
+}
+
+TRACEPOINT_PROBE(syscalls, sys_enter_bpf) {
+    if (args->cmd != 5) {  // BPF_PROG_LOAD
+        return 0;
+    }
+    struct kernel_event_t data = {};
+    who(&data, KERNEL_BPF);
+    bpf_probe_read_user(&data.value, sizeof(data.value), args->uattr);  // attr.prog_type
+    if (kernel_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
+        count_drop(7);  // kernel_events
+    }
+    return 0;
+}
+
+TRACEPOINT_PROBE(syscalls, sys_enter_io_uring_setup) {
+    struct kernel_event_t data = {};
+    who(&data, KERNEL_IO_URING);
+    if (kernel_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
+        count_drop(7);  // kernel_events
+    }
+    return 0;
+}
+
+TRACEPOINT_PROBE(sock, inet_sock_set_state) {
+    if (args->newstate != TCP_LISTEN) {
+        return 0;
+    }
+    struct kernel_event_t data = {};
+    who(&data, KERNEL_LISTEN);
+    data.value = args->sport;
+    if (args->family == AF_INET6) {
+        data.is_v6 = 1;
+        bpf_probe_read_kernel(&data.addr, sizeof(data.addr), args->saddr_v6);
+    } else {
+        bpf_probe_read_kernel(&data.addr, 4, args->saddr);
+    }
+    if (kernel_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
+        count_drop(7);  // kernel_events
     }
     return 0;
 }
@@ -581,6 +858,12 @@ class EBPFTelemetryEngine:
         self.exec_baseline = None
         self.conn_baseline = None
         self.delete_baseline = None
+        # security.behaviour_baseline.KernelBaseline and RareAlerts, set by the gate.
+        self.kernel_baseline = None
+        self.rare_alerts = None
+        self.mounts = MountTable()
+        # PIDs of programs that started, for the search for hidden processes.
+        self.recent_pids = deque(maxlen=4096)
 
         # Events the kernel could not queue because a ring buffer was full.
         self.ringbuf_drops = {name: 0 for name in RINGBUF_STREAMS}
@@ -604,6 +887,7 @@ class EBPFTelemetryEngine:
             self.bpf["tcp_retransmit_events"].open_ring_buffer(self._handle_tcp_retransmit)
             self.bpf["privilege_events"].open_ring_buffer(self._handle_privilege_event)
             self.bpf["honeypot_events"].open_ring_buffer(self._handle_honeypot_event)
+            self.bpf["kernel_events"].open_ring_buffer(self._handle_kernel_event)
             
             self.missing_probes = self._attach_kprobes()
 
@@ -771,30 +1055,83 @@ class EBPFTelemetryEngine:
 
     def _handle_exec_event(self, cpu, data, size):
         event = self.bpf["exec_events"].event(data)
-        filename = event.filename.decode("utf-8", "ignore")
-        comm = event.comm.decode("utf-8", "ignore")
+        count = event.dir_count & 0xFF
+        raw = bytes(event.dir)
+        parts = [exact_text(raw[i * DIR_PART_LEN:(i + 1) * DIR_PART_LEN]) for i in range(min(count, DIR_PARTS))]
+        self._record_exec(
+            pid=event.pid, uid=event.uid, comm=_text(event.comm), parent=_text(event.pcomm),
+            filename=exact_text(event.filename), exe_name=exact_text(event.exe_name), exe_links=event.exe_links,
+            dir_kind=event.dir_kind, parts=parts, cut=bool(event.dir_count & DIR_CUT), dev=event.dir_dev)
+
+    def _record_exec(self, *, pid, uid, comm, parent, filename, exe_name, exe_links, dir_kind, parts, cut, dev):
         from security.telemetry_sanitizer import sanitize_telemetry
-        raw = {"pid": str(event.pid), "comm": comm, "path": filename}
-        clean = sanitize_telemetry(raw)
-        clean_pid = int(clean.get("pid")) if clean.get("pid") else event.pid
+        path = program_path(filename, dir_kind, parts, cut, dev, self.mounts)
+        clean = sanitize_telemetry({"comm": comm, "path": path})
         clean_comm = clean.get("comm", "")
-        clean_filename = clean.get("path", "")
-        clean_parent = sanitize_telemetry({"comm": event.pcomm.decode("utf-8", "ignore")}).get("comm", "")
+        clean_parent = sanitize_telemetry({"comm": parent}).get("comm", "")
         with self.lock:
+            self.recent_pids.append(pid)
             self.exec_deque.append({
-                "pid": clean_pid,
-                "uid": event.uid,
+                "pid": pid,
+                "uid": uid,
                 "comm": clean_comm,
                 "parent": clean_parent,
-                "filename": clean_filename,
+                "filename": clean.get("path", ""),
                 "timestamp": time.time()
             })
+        from security.behaviour_baseline import SHELL_LIKE
+        in_memory = exe_name.startswith("memfd:")
+        # A script passed by descriptor runs in an interpreter that is an ordinary file.
+        by_descriptor = filename.startswith(("/dev/fd/", "/proc/self/fd/")) and bool(SHELL_LIKE.fullmatch(exe_name))
+        if in_memory or by_descriptor:
+            if self.rare_alerts is not None:
+                what = exe_name if in_memory else f"a script given to {exe_name}"
+                self.rare_alerts.report("exec_fileless", f"{what}|{clean_parent}",
+                                        f"{clean_comm} (PID {pid}, started by {clean_parent})",
+                                        f"ran {what} from memory, as {filename} (uid {uid})")
+            return
+        if exe_links == 0:
+            # Deleted while still running, then started again: an update of the
+            # program (browsers restart their helpers from /proc/self/exe).
+            path = path + " (deleted)" if path else exe_name + " (deleted)"
         baseline = self.exec_baseline
         if baseline is not None:
             try:
-                baseline.observe(clean_filename, clean_comm, clean_pid, clean_parent)
+                baseline.observe(path, clean_comm, pid, clean_parent)
             except Exception as e:
                 logger.error("Exec baseline failed: %s", e)
+
+    def _handle_kernel_event(self, cpu, data, size):
+        event = self.bpf["kernel_events"].event(data)
+        address = ""
+        if event.kind == KERNEL_LISTEN:
+            packed = bytes(event.addr)
+            address = (socket.inet_ntop(socket.AF_INET6, packed) if event.is_v6
+                       else socket.inet_ntop(socket.AF_INET, packed[:4]))
+        self._record_kernel_event(
+            kind=event.kind, pid=event.pid, uid=event.uid, comm=_text(event.comm),
+            program=exact_text(event.program) or exact_text(event.comm), value=event.value,
+            name=exact_text(event.name), address=address)
+
+    def _record_kernel_event(self, *, kind, pid, uid, comm, program, value, name, address):
+        baseline = self.kernel_baseline
+        if baseline is None or pid == os.getpid():
+            return              # the gate's own probes are BPF programs too
+        if kind == KERNEL_LISTEN and (_is_loopback(address) or address.startswith("::ffff:127.")):
+            return              # not reachable from outside
+        observed = {
+            KERNEL_MODULE: f"module|{name}|{value:#x}",
+            KERNEL_BPF: f"bpf|{program}|{value}",
+            KERNEL_IO_URING: f"io_uring|{program}|",
+            KERNEL_LISTEN: f"listen|{program}|{value}|{address}",
+        }.get(kind)
+        if observed is None:
+            return
+        from security.telemetry_sanitizer import sanitize_telemetry
+        try:
+            baseline.observe(observed, sanitize_telemetry({"comm": comm}).get("comm", ""), pid, "")
+        except Exception as e:
+            logger.error("Kernel baseline failed: %s", e)
 
     def _handle_openat2_event(self, cpu, data, size):
         event = self.bpf["openat2_events"].event(data)
@@ -816,7 +1153,7 @@ class EBPFTelemetryEngine:
             })
 
     def _handle_delete_event(self, cpu, data, size):
-        """Record an unlinkat syscall attempt; sys_enter does not prove deletion succeeded."""
+        """Record an unlink or unlinkat attempt; sys_enter does not prove deletion succeeded."""
         event = self.bpf["delete_events"].event(data)
         filename = event.filename.decode("utf-8", "ignore")
         comm = event.comm.decode("utf-8", "ignore")
@@ -826,7 +1163,7 @@ class EBPFTelemetryEngine:
             "comm": comm,
             "path": filename,
         })
-        program = sanitize_telemetry({"comm": _text(event.program)}).get("comm", "")
+        program = exact_text(event.program)
         record = {
             "syscall": "sys_enter_unlinkat",
             "pid": int(clean.get("pid") or event.pid),
@@ -858,7 +1195,7 @@ class EBPFTelemetryEngine:
         clean_comm = clean.get("comm", "")
         clean_daddr = clean.get("ip", "")
         clean_dport = int(clean.get("port")) if clean.get("port") else event.dport
-        program = sanitize_telemetry({"comm": _text(event.program)}).get("comm", "") or clean_comm
+        program = exact_text(event.program) or clean_comm
         if clean_daddr in self.watched_hosts:
             if clean_pid == os.getpid():
                 return      # the gate asking its own tripwire for news
@@ -893,8 +1230,12 @@ class EBPFTelemetryEngine:
 
     def _handle_tcp_retransmit(self, cpu, data, size):
         event = self.bpf["tcp_retransmit_events"].event(data)
-        saddr_str = socket.inet_ntoa(struct.pack("=I", event.saddr))
-        daddr_str = socket.inet_ntoa(struct.pack("=I", event.daddr))
+        if event.is_v6:
+            saddr_str = socket.inet_ntop(socket.AF_INET6, bytes(event.saddr6))
+            daddr_str = socket.inet_ntop(socket.AF_INET6, bytes(event.daddr6))
+        else:
+            saddr_str = socket.inet_ntoa(struct.pack("=I", event.saddr))
+            daddr_str = socket.inet_ntoa(struct.pack("=I", event.daddr))
         from security.telemetry_sanitizer import sanitize_telemetry
         raw = {
             "ip": saddr_str, "port": str(event.sport),
@@ -997,8 +1338,8 @@ class EBPFTelemetryEngine:
                 disposition="observed",
                 session_id="system_protection"
             )
-        except Exception:
-            pass
+        except Exception as e:
+            logger.error("Could not record %s: %s", event_type, e)
 
     def _handle_honeypot_event(self, cpu, data, size):
         event = self.bpf["honeypot_events"].event(data)
@@ -1065,6 +1406,11 @@ class EBPFTelemetryEngine:
     def get_recent_execs(self, n=20) -> list:
         with self.lock:
             return list(self.exec_deque)[-n:]
+
+    def get_recent_pids(self) -> list:
+        """PIDs of the programs that started most recently."""
+        with self.lock:
+            return list(self.recent_pids)
 
     def get_recent_opens(self, n=20) -> list:
         with self.lock:

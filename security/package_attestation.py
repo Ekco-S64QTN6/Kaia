@@ -9,9 +9,15 @@ them against the disk:
 * the binaries Kaia's own executor runs (nft, bwrap, systemd-run, ...) and the
   Python interpreter the gate runs on;
 
-and looks for set-user-ID / set-group-ID files under ``/usr`` that no package
-owns. A changed setuid binary, PAM module or loader is how a local root
-backdoor survives; an unowned setuid file is a planted one.
+* the links among those (``/usr/bin/python3`` pointing somewhere else is a
+  replaced Python);
+* the packaged files that start programs by themselves: units, generators, udev
+  rules, pacman hooks and their scripts, D-Bus services, polkit rules;
+
+and looks under ``/usr`` and ``/opt`` for what no package owns: set-user-ID and
+set-group-ID files, programs with a root capability, and entries in the
+directories that start programs. A changed setuid binary, PAM module or loader
+is how a local root backdoor survives; an unowned one is a planted one.
 
 Limits, stated plainly: the local package database is not signed, so root can
 rewrite an mtree along with the file. This catches tampering by anything short
@@ -69,6 +75,25 @@ CRITICAL_PATTERNS = (
     re.compile(r"/usr/lib/libsystemd\.so[.0-9]*"),
     re.compile(r"/usr/bin/python3\.[0-9]+"),
 )
+# What packages put here is run without anybody asking for it.
+STARTUP_DIRS = (
+    "/usr/lib/systemd/system/", "/usr/lib/systemd/user/", "/usr/lib/systemd/system-generators/",
+    "/usr/lib/systemd/user-generators/", "/usr/lib/systemd/system-environment-generators/",
+    "/usr/lib/systemd/user-environment-generators/", "/usr/lib/systemd/system-shutdown/",
+    "/usr/lib/systemd/system-sleep/", "/usr/lib/udev/rules.d/", "/usr/lib/modules-load.d/", "/usr/lib/modprobe.d/",
+    "/usr/lib/binfmt.d/", "/usr/lib/initcpio/", "/usr/lib/kernel/install.d/", "/usr/lib/NetworkManager/dispatcher.d/",
+    "/usr/share/libalpm/hooks/", "/usr/share/libalpm/scripts/", "/usr/share/dbus-1/system-services/",
+    "/usr/share/dbus-1/services/", "/usr/share/polkit-1/rules.d/", "/usr/lib/security/", "/usr/lib/tmpfiles.d/",
+)
+# Capabilities that are root by another name. The rest (binding a low port,
+# reading the network) are common and give away little.
+ROOT_CAPABILITIES = {0: "cap_chown", 1: "cap_dac_override", 2: "cap_dac_read_search", 3: "cap_fowner", 4: "cap_fsetid",
+                     6: "cap_setgid", 7: "cap_setuid", 8: "cap_setpcap", 16: "cap_sys_module", 17: "cap_sys_rawio",
+                     19: "cap_sys_ptrace", 21: "cap_sys_admin", 31: "cap_setfcap", 39: "cap_bpf"}
+# A capability can come inside the package archive, which pacman's record does
+# not keep. It is then as old as the installation; one added later is not, and
+# the time a file's attributes changed cannot be set back.
+INSTALL_SECONDS = 300
 
 _ESCAPE = re.compile(r"\\([0-7]{3}|\\)")
 
@@ -138,15 +163,18 @@ def read_mtree(path: str) -> str:
 
 
 def iter_packages(local_db: str = PACMAN_LOCAL_DB) -> Iterable[Tuple[str, str]]:
-    """(package dir name, mtree path) for every installed package."""
+    """(package dir name, mtree path) for every installed package.
+
+    One without an mtree is named too: reading it then fails and is reported.
+    Leaving it out meant that deleting one file stopped the check of a package.
+    """
     try:
         names = sorted(os.listdir(local_db))
     except OSError as e:
         raise RuntimeError(f"cannot list {local_db}: {e}") from e
     for name in names:
-        mtree = os.path.join(local_db, name, "mtree")
-        if os.path.isfile(mtree):
-            yield name, mtree
+        if os.path.isdir(os.path.join(local_db, name)):
+            yield name, os.path.join(local_db, name, "mtree")
 
 
 def _resolve_id(name: str, kind: str) -> Optional[int]:
@@ -204,6 +232,8 @@ def tmpfiles_overrides(dirs: Tuple[str, ...] = TMPFILES_DIRS) -> Dict[str, dict]
 
 
 def is_critical(path: str, entry: dict) -> bool:
+    if entry.get("type") == "link":
+        return path in CRITICAL_PATHS or any(p.fullmatch(path) for p in CRITICAL_PATTERNS)
     if entry.get("type") != "file":
         return False
     mode = entry.get("mode")
@@ -212,6 +242,24 @@ def is_critical(path: str, entry: dict) -> bool:
     if path in CRITICAL_PATHS or path.startswith(CRITICAL_PREFIXES):
         return True
     return any(p.fullmatch(path) for p in CRITICAL_PATTERNS)
+
+
+def starts_programs(path: str, entry: dict) -> bool:
+    return entry.get("type") in ("file", "link") and path.startswith(STARTUP_DIRS)
+
+
+def file_capabilities(path: str) -> set:
+    """Names of the root-like capabilities a program file carries."""
+    try:
+        raw = os.getxattr(path, "security.capability", follow_symlinks=False)
+    except OSError:
+        return set()
+    if len(raw) < 12:                     # struct vfs_cap_data: magic, then (permitted, inheritable) words
+        return set()
+    low = int.from_bytes(raw[4:8], "little")
+    high = int.from_bytes(raw[12:16], "little") if len(raw) >= 20 else 0
+    bits = low | (high << 32)
+    return {name for bit, name in ROOT_CAPABILITIES.items() if bits & (1 << bit)}
 
 
 def sha256_no_follow(path: str, limit: int = MAX_HASH_BYTES) -> str:
@@ -241,6 +289,18 @@ def verify_entry(path: str, entry: dict, lstat=os.lstat, hasher=sha256_no_follow
     def finding(kind, detail):
         return {"path": path, "kind": kind, "detail": detail}
 
+    if entry.get("type") == "link":
+        try:
+            target = os.readlink(path)
+        except FileNotFoundError:
+            return finding("missing", "link recorded by its package is gone")
+        except OSError as e:
+            return finding("type_changed", f"no longer a link: {e.strerror}")
+        if entry.get("link") is None:
+            return finding("unverifiable", "package record has no link target")
+        if target != _unescape(entry["link"]):
+            return finding("content_changed", f"points to {target[:120]}, package says {entry['link'][:120]}")
+        return None
     if entry.get("sha256") is None or entry.get("mode") is None:
         return finding("unverifiable", "package record has no digest or mode")
     try:
@@ -281,12 +341,16 @@ def verify_entry(path: str, entry: dict, lstat=os.lstat, hasher=sha256_no_follow
     return finding(kind, "; ".join(problems))
 
 
-def scan_unowned_privileged(owned: set, roots: Tuple[str, ...] = ("/usr",),
-                            max_entries: int = MAX_UNOWNED_SCAN_ENTRIES) -> Tuple[List[str], bool]:
-    """Set-user/group-ID regular files under ``roots`` that no package owns.
+def scan_unowned_privileged(owned: set, roots: Tuple[str, ...] = ("/usr", "/opt"),
+                            max_entries: int = MAX_UNOWNED_SCAN_ENTRIES, startup: Tuple[str, ...] = (),
+                            capable: Optional[dict] = None) -> Tuple[List[str], bool]:
+    """Files under ``roots`` that grant or start something and that no package owns.
 
-    Stays on one filesystem per root and never follows symlinks. Returns the
-    paths and whether the scan completed within ``max_entries``.
+    Set-user/group-ID regular files, programs with a root-like capability, and
+    any file in one of the ``startup`` directories. ``capable`` collects
+    {path: capabilities} of every capable program, owned ones included. Stays on
+    one filesystem per root and never follows symlinks. Returns the paths and
+    whether the scan completed within ``max_entries``.
     """
     found: List[str] = []
     seen = 0
@@ -298,6 +362,7 @@ def scan_unowned_privileged(owned: set, roots: Tuple[str, ...] = ("/usr",),
         stack = [root]
         while stack:
             directory = stack.pop()
+            starts = (directory + "/").startswith(startup) if startup else False
             try:
                 it = os.scandir(directory)
             except OSError:
@@ -314,11 +379,43 @@ def scan_unowned_privileged(owned: set, roots: Tuple[str, ...] = ("/usr",),
                     if stat.S_ISDIR(st.st_mode):
                         if st.st_dev == root_dev:
                             stack.append(entry.path)
-                    elif stat.S_ISREG(st.st_mode) and st.st_mode & 0o6000 and entry.path not in owned:
+                        continue
+                    grants = stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o6000)
+                    if stat.S_ISREG(st.st_mode) and st.st_mode & 0o111:
+                        capabilities = file_capabilities(entry.path)
+                        if capabilities:
+                            grants = True
+                            if capable is not None:
+                                capable[entry.path] = capabilities
+                    if (grants or starts) and entry.path not in owned:
                         found.append(entry.path)
                         if len(found) >= MAX_FINDINGS:
                             return found, False
     return found, True
+
+
+def _installed_at(record_dir: str) -> float:
+    with open(os.path.join(record_dir, "desc"), encoding="utf-8", errors="replace") as f:
+        m = re.search(r"^%INSTALLDATE%\n(\d+)$", f.read(1024 * 1024), re.M)
+    return float(m.group(1)) if m else 0.0
+
+
+def _capability_findings(capable: dict, packages_of: dict, fs_root: str) -> List[dict]:
+    """Packaged programs that got a root-like capability after their installation."""
+    findings = []
+    for path, capabilities in sorted(capable.items()):
+        package = packages_of.get(path)
+        if package is None:
+            continue                      # owned by nobody: reported by the scan
+        try:
+            changed = os.lstat(fs_root + path).st_ctime
+            if changed <= _installed_at(os.path.join(fs_root + PACMAN_LOCAL_DB, package)) + INSTALL_SECONDS:
+                continue
+        except OSError:
+            pass
+        findings.append({"path": path, "package": package, "kind": "mode_changed",
+                         "detail": f"has {', '.join(sorted(capabilities))}, added after it was installed"})
+    return findings
 
 
 def attest(fs_root: str = "", verify=verify_entry, scan=scan_unowned_privileged) -> dict:
@@ -330,7 +427,7 @@ def attest(fs_root: str = "", verify=verify_entry, scan=scan_unowned_privileged)
     started = time.time()
     local_db = fs_root + PACMAN_LOCAL_DB
     overrides = tmpfiles_overrides(tuple(fs_root + d for d in TMPFILES_DIRS))
-    owned: set = set()
+    owned: Dict[str, str] = {}
     findings: List[dict] = []
     errors: List[str] = []
     checked = packages = 0
@@ -342,8 +439,8 @@ def attest(fs_root: str = "", verify=verify_entry, scan=scan_unowned_privileged)
             errors.append(f"{name}: {e}")
             continue
         for path, entry in entries.items():
-            owned.add(path)
-            if not is_critical(path, entry):
+            owned[path] = name
+            if not (is_critical(path, entry) or starts_programs(path, entry)):
                 continue
             checked += 1
             if path in overrides:
@@ -356,13 +453,20 @@ def attest(fs_root: str = "", verify=verify_entry, scan=scan_unowned_privileged)
             if result is not None and len(findings) < MAX_FINDINGS:
                 result["package"] = name
                 findings.append(result)
-    unowned, complete = scan({fs_root + p for p in owned}, (fs_root + "/usr",))
+    capable: Dict[str, set] = {}
+    unowned, complete = scan({fs_root + p for p in owned}, (fs_root + "/usr", fs_root + "/opt"),
+                             startup=tuple(fs_root + d for d in STARTUP_DIRS), capable=capable)
     unowned = [p[len(fs_root):] for p in unowned]
+    findings += _capability_findings({p[len(fs_root):]: c for p, c in capable.items()}, owned, fs_root)
+    if errors:
+        # Without their records nothing tells what belongs to those packages.
+        unowned = [p for p in unowned if not p.startswith(STARTUP_DIRS)]
     return {
         "packages": packages,
         "checked": checked,
-        "findings": findings,
-        "unowned_privileged": unowned,
+        "findings": findings[:MAX_FINDINGS],
+        "unowned_privileged": [p for p in unowned if not p.startswith(STARTUP_DIRS)],
+        "unowned_startup": [p for p in unowned if p.startswith(STARTUP_DIRS)],
         "unowned_scan_complete": complete,
         "errors": errors[:50],
         "duration": round(time.time() - started, 1),
@@ -380,6 +484,7 @@ ALTERED_KINDS = ("content_changed", "mode_changed", "owner_changed", "type_chang
 EVENT_ALTERED = "package_file_altered"
 EVENT_UNVERIFIABLE = "package_file_unverifiable"
 EVENT_UNOWNED = "privileged_file_unowned"
+EVENT_STARTUP_UNOWNED = "startup_file_unowned"
 
 
 class PackageAttestationMonitor:
@@ -427,7 +532,11 @@ class PackageAttestationMonitor:
         for f in report["findings"]:
             current[(f["path"], "file")] = f"{f['kind']}: {f['detail']}"
         for path in report["unowned_privileged"]:
-            current[(path, "unowned")] = "set-user/group-ID file owned by no package"
+            current[(path, "unowned")] = "set-user/group-ID or capable file owned by no package"
+        for path in report.get("unowned_startup", []):
+            current[(path, "startup")] = "starts programs by itself and belongs to no package"
+        for problem in report["errors"]:
+            current[(problem.split(":", 1)[0], "record")] = f"unverifiable: {problem}"
         for key, detail in current.items():
             if self._reported.get(key) == detail:
                 continue
@@ -437,6 +546,9 @@ class PackageAttestationMonitor:
             if what == "unowned":
                 event_type = EVENT_UNOWNED
                 logger.critical("Privileged file owned by no package: %s", path)
+            elif what == "startup":
+                event_type = EVENT_STARTUP_UNOWNED
+                logger.warning("Start-up file owned by no package: %s", path)
             elif kind in ALTERED_KINDS:
                 event_type = EVENT_ALTERED
                 logger.critical("Packaged file altered: %s (%s) %s", path, package, detail)
@@ -448,9 +560,9 @@ class PackageAttestationMonitor:
         self._reported = current
 
         altered = sum(1 for d in current.values() if d.split(":", 1)[0] in ALTERED_KINDS)
-        unowned = len(report["unowned_privileged"])
+        unowned = len(report["unowned_privileged"]) + len(report.get("unowned_startup", []))
         detail = (f"{report['checked']} critical files from {report['packages']} packages; "
-                  f"{altered} altered, {unowned} unowned privileged, "
+                  f"{altered} altered, {unowned} unowned, "
                   f"{len(current) - altered - unowned} unverifiable")
         state = "active"
         if report["errors"] or not report["unowned_scan_complete"]:
@@ -578,13 +690,14 @@ def signed_attest(fs_root: str = "", verify_sig=gpgv_verify, member_sha256=archi
     archive or signature is not cached; informational, the cache may be cleaned).
     """
     started = time.time()
-    findings, checked, packages, unverified = [], 0, 0, []
+    findings, checked, packages, unverified, errors = [], 0, 0, [], []
     for name, mtree_path in iter_packages(fs_root + PACMAN_LOCAL_DB):
         try:
             entries = parse_mtree(read_mtree(mtree_path))
-        except Exception:
+        except Exception as e:
+            errors.append(f"{name}: {e}")
             continue
-        critical = {p: e for p, e in entries.items() if is_critical(p, e)}
+        critical = {p: e for p, e in entries.items() if e.get("type") == "file" and is_critical(p, e)}
         if not critical:
             continue
         packages += 1
@@ -620,4 +733,4 @@ def signed_attest(fs_root: str = "", verify_sig=gpgv_verify, member_sha256=archi
                 findings.append({"path": path, "kind": "differs_from_signed_package", "package": name,
                                  "detail": "SHA-256 differs from the file in the signed package"})
     return {"packages": packages, "checked": checked, "findings": findings[:MAX_FINDINGS],
-            "no_signed_package": unverified, "duration": round(time.time() - started, 1)}
+            "no_signed_package": unverified, "errors": errors[:50], "duration": round(time.time() - started, 1)}

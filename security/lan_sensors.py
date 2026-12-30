@@ -155,6 +155,8 @@ class LanSensorMonitor:
         self._position = {s.name: ("", 0) for s in self.sensors}   # sensor -> (run, last contact read)
         self._problems = {}
         self._watching = {}
+        self._closed = {}         # sensor -> ports it could not open
+        self.lost = 0
         self._reported = {}       # (sensor, ip) -> (time, ports already reported)
         self.contacts = 0
         self._stop = threading.Event()
@@ -224,6 +226,13 @@ class LanSensorMonitor:
             numbers = [e.get("n") for e in answer["events"] if isinstance(e, dict) and type(e.get("n")) is int]
             self._position[sensor.name] = (answer["run"], max(numbers, default=answer["last"]))
             self._watching[sensor.name] = len(answer.get("listening") or [])
+            closed = answer.get("failed")
+            self._closed[sensor.name] = [p for p in closed if type(p) is int][:20] if isinstance(closed, list) else []
+            lost = answer.get("lost")
+            if type(lost) is int and lost > 0 and run == answer["run"]:
+                # Its memory ran over before it was asked: somebody knocked very often.
+                logger.warning("LAN sensor %s: %d contacts were overwritten before they were read", sensor.name, lost)
+                self.lost += min(lost, 10**6)
             by_address = {}
             for event in events:
                 by_address.setdefault(event["ip"], []).append(event)
@@ -234,9 +243,14 @@ class LanSensorMonitor:
     def _report(self) -> None:
         beat = 2 * self.interval + TIMEOUT * len(self.sensors)
         parts = [f"{s.name}: " + (f"no answer ({self._problems[s.name]})" if s.name in self._problems
-                                  else f"watching {self._watching.get(s.name, 0)} ports") for s in self.sensors]
-        control_health.report("lan_sensors", "degraded" if self._problems else "active",
-                              "; ".join(parts) + f"; {self.contacts} contacts", heartbeat_interval=beat)
+                                  else f"watching {self._watching.get(s.name, 0)} ports"
+                                       + (f", could not open {', '.join(map(str, self._closed[s.name]))}"
+                                          if self._closed.get(s.name) else "")) for s in self.sensors]
+        blind = [s.name for s in self.sensors if s.name not in self._problems and s.name in self._watching
+                 and (not self._watching[s.name] or self._closed.get(s.name))]
+        control_health.report("lan_sensors", "degraded" if self._problems or blind else "active",
+                              "; ".join(parts) + f"; {self.contacts} contacts"
+                              + (f"; {self.lost} not read in time" if self.lost else ""), heartbeat_interval=beat)
         control_health.heartbeat("lan_sensors")
 
     def _run(self) -> None:

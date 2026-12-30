@@ -1,6 +1,6 @@
 # Roadmap
 
-What is still to build or verify. Updated 29 December 2026. What is implemented, and at what
+What is still to build or verify. Updated 30 December 2026. What is implemented, and at what
 evidence level, is in [master_plan.md](master_plan.md) §10.5; how to verify a deployed host is in
 [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md). Open work is tracked as GitHub issues; the
 numbers below link the detail.
@@ -29,6 +29,8 @@ installed host can prove what is running.
 7. **Done 2026-12-29:** the December review deployed with a fresh baseline. The drill passed on the
    host (block and removal, firewall and ledger), 21 controls active and 3 off, 5 of 5 decoy files
    watched, notifications running, the network tripwire answering.
+8. Deploy the 30 December changes (start-up watch, hidden things, new probes) and look at the first
+   week of events: what the new watches say about a normal week decides whether a level is right.
 
 ## Remaining work from the November review
 
@@ -37,7 +39,6 @@ Ordered by how much each would have prevented or shortened a failure already see
 | Item | Why | What it takes |
 |:--|:--|:--|
 | **Alerts beyond the desktop** | Desktop notifications exist (2026-12-29). Nobody sees them while away from the machine | An optional operator-configured webhook or mail relay, sent from an unprivileged unit and never from the gate |
-| **Lockdown drill** | `kaia_drill.py` proves blocking on the installed gate. The lockdown itself is only exercised by a real one | A dry run that validates the lockdown ruleset and the restore point without applying them |
 | **UDP in connection telemetry** | TCP is observed over IPv4 and IPv6. DNS and QUIC over UDP are invisible to the connection baseline | `udp_sendmsg` sampled per (program, port); extend the baseline key unchanged |
 | **`run_script` on the deployed host** | Allowlisted scripts are looked up in the gate's home directory, which under `ProtectHome=tmpfs` is an empty tmpfs: the action cannot find any script once deployed. The Bubblewrap profile also binds the workspace (`/opt/kaia`) read-write | Decide: remove the action from the deployed lattice, or provision a root-owned `/etc/kaia/scripts/` bound read-only, with the workspace bound read-only too |
 | **Daily digest** | A daily notification gives the counts (2026-12-29). There is no record a person reads of "what happened yesterday" | An unprivileged daily timer writing a short report (new first-seen executables and ports, control health changes, advisories, backup age) to the state directory and the HUD |
@@ -48,12 +49,14 @@ Ordered by how much each would have prevented or shortened a failure already see
 | Item | State | What is left |
 |:--|:--|:--|
 | **Control health** | Every control reports its state with heartbeats (including the event database and the audit ledger); an unprivileged timer outside the gate checks freshness and `kaia-restore-blocks` | Host verification (#101); database and threat-intel freshness |
-| **Kernel telemetry** | program starts (`sched_process_exec`), TCP connect over IPv4 and IPv6, retransmit, `commit_creds` root gains, openat2, unlinkat attempts, honeypot inodes; ring buffers with drop counters; kprobes attached individually (a partial load is `degraded`); a local compile check | After a kernel upgrade, control health says the probes need a reboot (#104; CO-RE not taken: decision in the changelog); not seen: in-place cred overwrites and capability-only gains; correlation of syscall attempts with outcomes |
+| **Kernel telemetry** | program starts (`sched_process_exec`) and programs without a file, module and BPF loads, io_uring, listeners, TCP connect over IPv4 and IPv6, retransmit, `commit_creds` root gains, openat2, deletions, honeypot inodes; ring buffers with drop counters; kprobes attached individually (a partial load is `degraded`); a local compile check | After a kernel upgrade, control health says the probes need a reboot (#104; CO-RE not taken: decision in the changelog); not seen: in-place cred overwrites and capability-only gains; correlation of syscall attempts with outcomes |
 | **Automatic blocking on a decoy read** | Decided 2026-12-29: stays off | The installed unit cannot see which address a reader is connected to, and events and control health say so. Making it work would also cut off the model API of an AI agent the owner runs. Decoy reads alert |
 | **Execution-blocking FIM** | Decided 2026-11-09: not built on this host | Builds legitimately execute from /tmp and cache directories, so a blocking policy (BPF LSM `bprm_check_security`) risks making the machine unusable on any bug; `exec_unusual_location` alerts cover detection. Revisit for a server profile with a fixed workload |
 | **End-to-end FIM / YARA response** | Rule generation, isolated validation and same-FD scanning exist; validation files moved out of the gate's private `/tmp` (2026-11-14) | `add rule` confirmed on the deployed host; the full event → verdict → response path, exercised on a controlled host |
 | **Network discovery** | NB and NBSTAT answer records, first-level encoded names, scoped names, bounded DNS compression parsing, and rejection of fragmented/reserved-flag IPv4 frames before UDP parsing | Alternate NBNS name encodings and target-network validation |
-| **Supply chain** | Completed pacman transactions are recorded; critical installed files (setuid/setgid, PAM, loader, libc, executor binaries) are attested against pacman's `mtree` every 6 h, and unowned setuid files under `/usr` are found | Attestation against signed packages in the cache (the local database is unsigned); wider scope on demand; AUR build tracking, repository and metadata changes, dependency-graph drift |
+| **Supply chain** | Completed pacman transactions are recorded; critical installed files (setuid/setgid, PAM, loader, libc, executor binaries) are attested against pacman's `mtree` every 6 h, and unowned setuid files under `/usr` are found | Attestation against signed packages in the cache (the local database is unsigned); wider scope on demand; repository and metadata changes, dependency-graph drift. AUR recipes are read before a build when the owner puts `kaia_aur_check.py` into paru's configuration |
+| **Start-up watch** | Every place that starts something by itself, and `/usr/local`; homes from the notifier (2026-12-30) | `~/.config` of programs that run commands of their own (editors, terminals); browser extensions |
+| **Hidden things** | Processes, modules, taint, mounts over `/proc`, pinned BPF (2026-12-30) | Programs attached without a pin need `CAP_SYS_ADMIN` to list. Comparison from outside the running kernel (a boot medium) for the case that it lies everywhere |
 | **Network decoys** | Filesystem decoys are non-destructive and self-cleaning; the SSH decoy is at `/var/backups` (#124); the gate request and nftables executor each have regression coverage | Decoy listeners and their namespace (the installer does not provision them). A [tripwire on a spare computer](LAN_SENSOR.md) does the same job from outside |
 | **Audit ledger growth** | Operator rotation carries active rules into the new ledger. Dashboards read the published ruleset | Monitor disk usage and the time required to verify growing event history |
 | **Capability-token replay protection** | HMAC signature, scope, bounded UTC validity and durable single-use consumption; the database fails closed | Include the persistent registry in deployed-host backup, permissions and capacity verification |

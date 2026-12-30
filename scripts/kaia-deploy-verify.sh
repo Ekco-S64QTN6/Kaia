@@ -55,7 +55,7 @@ systemctl start kaia-health-check.service; journalctl -u kaia-health-check -n 15
 step "5b. honeypot coverage (expect 5 of 5 decoy/canary files)"
 journalctl -u kaia-policy-gate --since "$START" --no-pager | grep -E "Honeypot inode watches|Could not create filesystem decoy" | tail -3
 
-step "5c. a block works, end to end (documentation address 192.0.2.1, removed again)"
+step "5c. blocking, lockdown rehearsal and noticing work, end to end (address 192.0.2.1, removed again)"
 python3 -I /opt/kaia/scripts/kaia_drill.py; echo "drill exit $?"
 
 step "5d. desktop notifications and network tripwires"

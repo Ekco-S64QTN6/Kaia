@@ -475,26 +475,6 @@ class KaiaCLI:
             status['error'] = f"An unexpected error occurred: {e}"
         return status
 
-    def list_directory_contents(self, path: str) -> List[str]:
-        """Lists the contents of a directory using Python's os module."""
-        try:
-            # Expand ~ and environment variables for robustness
-            expanded_path = os.path.expandvars(os.path.expanduser(path))
-
-            # Check if the path exists and is a directory
-            if not os.path.isdir(expanded_path):
-                return [f"Error: The path '{path}' does not exist or is not a directory."]
-
-            # Use os.listdir to get a list of all entries in the directory
-            contents = os.listdir(expanded_path)
-
-            # Return the list of contents, sorted for readability
-            return sorted(contents)
-
-        except Exception as e:
-            logger.error(f"Error listing directory contents for '{path}': {e}")
-            return [f"Error: Failed to list directory contents. Reason: {e}"]
-
     # Command Generation (Structured Security Intent)
     def generate_command(self, user_query: str) -> Tuple[str, Optional[str]]:
         """Generates a structured security intent JSON payload based on user query using LLM."""
@@ -565,31 +545,3 @@ class KaiaCLI:
             return json.dumps(validate_command_intent(json.loads(clean_json))), None
         except Exception as e:
             return "", f"Failed to generate structured intent: {e}"
-
-    # Command Execution
-    def execute_command(self, command: str, cwd: Optional[str] = None) -> Tuple[bool, str, str]:
-        """Executes a given shell command with tilde, $HOME, and $USER expansion."""
-        try:
-            # Use os.path.expanduser for both ~ and ~user patterns
-            # Use os.path.expandvars for $VAR patterns
-            expanded_command = os.path.expandvars(os.path.expanduser(command))
-
-            command_parts = shlex.split(expanded_command)
-            result = subprocess.run(
-                command_parts,
-                text=True,
-                capture_output=True,
-                check=False,  # Set to False to handle non-zero exit codes manually
-                cwd=cwd,
-                timeout=config.TIMEOUT_SECONDS
-            )
-            if result.returncode == 0:
-                return True, result.stdout.strip(), result.stderr.strip()
-            else:
-                return False, result.stdout.strip(), result.stderr.strip()
-        except subprocess.TimeoutExpired:
-            return False, "", f"Command timed out after {config.TIMEOUT_SECONDS} seconds."
-        except FileNotFoundError:
-            return False, "", f"Command not found: {command_parts[0]}"
-        except Exception as e:
-            return False, "", str(e)

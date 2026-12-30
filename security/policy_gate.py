@@ -419,7 +419,9 @@ class PolicyGate:
             try:
                 os.unlink(self.socket_path)
             except OSError as e:
-                logger.error(f"Failed to remove existing socket file: {e}")
+                logger.critical(f"Failed to remove existing socket file: {e}")
+                control_health.report("policy_gate", "failed", f"cannot replace {self.socket_path}: {e}")
+                self.is_running = False
                 return
 
         self.server_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1157,7 +1159,22 @@ if __name__ == "__main__":
     ebpf.conn_baseline = ConnBaseline(os.path.join(str(config.STATE_DIR), CONN_FILE_NAME))
     from security.behaviour_baseline import DeletionRateBaseline, DELETE_FILE_NAME
     ebpf.delete_baseline = DeletionRateBaseline(os.path.join(str(config.STATE_DIR), DELETE_FILE_NAME))
+    from security.behaviour_baseline import KernelBaseline, RareAlerts, KERNEL_FILE_NAME
+    from security.ebpf_telemetry import loaded_modules
+    ebpf.kernel_baseline = KernelBaseline(os.path.join(str(config.STATE_DIR), KERNEL_FILE_NAME))
+    ebpf.kernel_baseline.know_modules(loaded_modules())
+    ebpf.rare_alerts = RareAlerts()
     ebpf.start()
+
+    # Hidden processes and modules, and what BPF code left behind. Alert-only.
+    from security.kernel_watch import KernelWatch, STATE_FILENAME as KERNEL_WATCH_FILE
+    kernel_watch = KernelWatch(os.path.join(str(config.STATE_DIR), KERNEL_WATCH_FILE), recent_pids=ebpf.get_recent_pids)
+    kernel_watch.start()
+
+    # The places that start programs by themselves. Alert-only.
+    from security.persistence_watch import PersistenceMonitor, STATE_FILENAME as PERSISTENCE_FILE
+    persistence = PersistenceMonitor(os.path.join(str(config.STATE_DIR), PERSISTENCE_FILE))
+    persistence.start()
 
     # Initialize and start Passive Discovery
     discovery = PassiveDiscoveryEngine.get_instance()
@@ -1196,7 +1213,8 @@ if __name__ == "__main__":
     def _exec_baseline_loop(stop=threading.Event()):
         while not stop.wait(60.0):
             for name, baseline in (("exec_baseline", ebpf.exec_baseline), ("conn_baseline", ebpf.conn_baseline),
-                                   ("delete_rate_baseline", ebpf.delete_baseline)):
+                                   ("delete_rate_baseline", ebpf.delete_baseline),
+                                   ("kernel_baseline", ebpf.kernel_baseline)):
                 if baseline is None:
                     continue
                 baseline.persist()
@@ -1204,6 +1222,7 @@ if __name__ == "__main__":
     control_health.report("exec_baseline", *ebpf.exec_baseline.health(), heartbeat_interval=60.0)
     control_health.report("conn_baseline", *ebpf.conn_baseline.health(), heartbeat_interval=60.0)
     control_health.report("delete_rate_baseline", *ebpf.delete_baseline.health(), heartbeat_interval=60.0)
+    control_health.report("kernel_baseline", *ebpf.kernel_baseline.health(), heartbeat_interval=60.0)
     threading.Thread(target=_exec_baseline_loop, daemon=True, name="exec-baseline").start()
 
     # The first write waits one interval, so it follows the socket bind below.
@@ -1228,6 +1247,8 @@ if __name__ == "__main__":
         else:
             stop_script_sentinel()
         ebpf.stop()
+        kernel_watch.stop()
+        persistence.stop()
         discovery.stop()
         honeypots.stop()
         lan_sensor_monitor.stop()
@@ -1237,7 +1258,7 @@ if __name__ == "__main__":
         firewall_state.stop()
         backup_monitor.stop()
         telemetry_publisher.stop()
-        for _b in (ebpf.exec_baseline, ebpf.conn_baseline, ebpf.delete_baseline):
+        for _b in (ebpf.exec_baseline, ebpf.conn_baseline, ebpf.delete_baseline, ebpf.kernel_baseline):
             if _b is not None:
                 _b.persist(force=True)
         health_publisher.stop()

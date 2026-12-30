@@ -7,14 +7,22 @@ the published control health and the event database, and shows:
 * each critical event, at once;
 * high events, gathered into one notification an hour at most;
 * a security control that failed, went stale, or recovered, and a silent gate;
+* one of Kaia's systemd units that failed (the daily package check, the daily
+  look for security updates), which the gate cannot know about;
+* a change to what starts by itself in the owner's home directory (autostart,
+  user units, shell start-up files, authorized SSH keys). The gate cannot see
+  homes, so this is the only place that looks;
 * once a day, a line saying what the last 24 hours held, so that silence
   means "nothing happened" and not "nothing works".
 
 It has no privileges, opens no network connection and changes nothing: the
-owner is in group kaiacord, which may read these files.
+owner is in group kaiacord, which may read these files. A program that already
+runs as the owner could stop this one; what it cannot do is add a start-up entry
+unseen while this runs.
 
 Settings (environment): KAIA_NOTIFY_HIGH=0 drops the hourly notification,
-KAIA_NOTIFY_DAILY=0 the daily one.
+KAIA_NOTIFY_DAILY=0 the daily one, KAIA_NOTIFY_HOME=0 the watch on the home
+directory.
 
     kaia_notify.py [--state-dir DIR] [--once] [--test]
 """
@@ -36,7 +44,7 @@ DEPLOY_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if DEPLOY_ROOT not in sys.path:
     sys.path.insert(0, DEPLOY_ROOT)
 
-from security import alert_levels, control_health  # noqa: E402  (importable without core.config)
+from security import alert_levels, control_health, persistence_watch, unit_health  # noqa: E402  (importable without core.config)
 from security.readonly_db import read_only_db  # noqa: E402
 
 POLL_SECONDS = 5.0
@@ -46,6 +54,15 @@ DAILY_HOUR = 12
 MAX_PER_MINUTE = 6          # past this, one notification says how many more
 GRACE_SECONDS = 120.0       # a gate being updated is silent for a while
 BAD = ("failed", "stale")
+UNITS_INTERVAL = 300.0
+HOME_INTERVAL = 60.0
+# These end with 1 for a finding; any other failure means that they could not look.
+UNIT_MEANS = {
+    "kaia-vuln-check.service": ("Kaia: security updates are waiting",
+                                "A published security hole has a fix this computer does not have yet: sudo pacman -Syu"),
+    "kaia-package-verify.service": ("Kaia: the package check found something",
+                                    "An installed file differs from what its signed package holds."),
+}
 
 
 def send(title: str, body: str, urgent: bool) -> bool:
@@ -59,7 +76,8 @@ def send(title: str, body: str, urgent: bool) -> bool:
 
 
 class Notifier:
-    def __init__(self, state_dir, memory_path, send=send, clock=time.time, high=True, daily=True):
+    def __init__(self, state_dir, memory_path, send=send, clock=time.time, high=True, daily=True,
+                 units=None, home=None):
         self.db = Path(state_dir) / "security_events.db"
         self.health = Path(state_dir) / control_health.FILE_NAME
         self.memory_path = Path(memory_path)
@@ -68,6 +86,12 @@ class Notifier:
         self._held_back = 0
         self._bad_since = {}
         self._told = set()                 # controls the owner has been told are down
+        self._units, self._units_at = units or (lambda: []), -1e18
+        self._home_at = -1e18
+        self.home = home and persistence_watch.PersistenceWatch(
+            self.memory_path.with_name("home_startup.json"), places=persistence_watch.HOME_PLACES,
+            root=str(home).rstrip("/") + "/", sink=self._home_changed, owners=lambda *_: {})
+        self._home_step = self.home and self.home.start
         self.memory = self._load()
 
     # --- memory: what has been shown, so a restart repeats and loses nothing ---
@@ -168,6 +192,45 @@ class Notifier:
                     self._told.add(name)
                     self._save()
 
+    # --- units the gate cannot report about ---
+    def check_units(self) -> None:
+        now = self._clock()
+        if now - self._units_at < UNITS_INTERVAL:
+            return
+        self._units_at = now
+        for unit in self._units():
+            name, state = unit["name"], unit["state"]
+            if name == "kaia-policy-gate.service":
+                continue                          # check_controls says that a gate is silent
+            stopped = name.endswith(".timer") and state == "degraded"
+            if state != "failed" and not stopped:
+                if name in self._told and self.notify(f"Kaia: {name} is fine again", unit["detail"]):
+                    self._told.discard(name)
+                    self._save()
+            elif name not in self._told:
+                title, body = f"Kaia: {name} " + ("does not run any more" if stopped else "failed"), unit["detail"]
+                if unit.get("exit") == 1:
+                    title, body = UNIT_MEANS.get(name, (title, body))
+                if self.notify(title, f"{body}\nDetails: journalctl -u {name} -n 30", urgent=True):
+                    self._told.add(name)
+                    self._save()
+
+    # --- the owner's own start-up entries ---
+    def _home_changed(self, event_type: str, path: str, detail: str) -> None:
+        bad = event_type == persistence_watch.EVENT_SUSPICIOUS
+        title = "Kaia: a suspicious start-up entry in your home" if bad else "Kaia: a start-up entry in your home changed"
+        print(f"<{2 if bad else 5}>~/{path}: {detail}", flush=True)
+        if not self.notify(title, f"~/{path}\n{detail}"[:400], urgent=bad):
+            raise RuntimeError("no desktop to show it on yet")      # the same change comes again
+
+    def check_home(self) -> None:
+        now = self._clock()
+        if self.home is None or now - self._home_at < HOME_INTERVAL:
+            return
+        self._home_at = now
+        self._home_step()
+        self._home_step = self.home.check
+
     # --- the daily line ---
     def check_daily(self) -> None:
         now = datetime.fromtimestamp(self._clock())
@@ -185,7 +248,8 @@ class Notifier:
             self._save()
 
     def step(self) -> None:
-        for check in (self.check_events, self.check_high, self.check_controls, self.check_daily):
+        for check in (self.check_events, self.check_high, self.check_controls, self.check_units, self.check_home,
+                      self.check_daily):
             try:
                 check()
                 self.memory.pop(f"error:{check.__name__}", None)
@@ -209,7 +273,9 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     notifier = Notifier(options.state_dir, options.memory,
                         high=os.environ.get("KAIA_NOTIFY_HIGH", "1") != "0",
-                        daily=os.environ.get("KAIA_NOTIFY_DAILY", "1") != "0")
+                        daily=os.environ.get("KAIA_NOTIFY_DAILY", "1") != "0",
+                        units=unit_health.unit_states,
+                        home=None if os.environ.get("KAIA_NOTIFY_HOME", "1") == "0" else os.path.expanduser("~"))
     while True:
         notifier.step()
         if options.once:

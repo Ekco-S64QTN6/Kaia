@@ -8,6 +8,7 @@
 # command asserts a compromise.
 #
 # Reverse with: scripts/kaia-unlock.sh
+# Rehearse with: scripts/kaia-lockdown.sh --check   (changes nothing)
 # ============================================================
 set -uo pipefail
 
@@ -96,6 +97,37 @@ if [ "$STATE_PATH_SAFE" -ne 1 ]; then
     SNAPSHOT=""
 fi
 
+# The table is named kaia_lockdown, not "filter": Arch's stock /etc/nftables.conf
+# names its own table "inet filter", so an unlock tool that looked for or deleted
+# that name could not tell the lockdown from the host's real firewall.
+LOCKDOWN_NFT='flush ruleset
+add table inet kaia_lockdown
+add chain inet kaia_lockdown input { type filter hook input priority 0; policy drop; }
+add chain inet kaia_lockdown forward { type filter hook forward priority 0; policy drop; }
+add chain inet kaia_lockdown output { type filter hook output priority 0; policy drop; }'
+
+# A rehearsal: would the real thing work? Only this exact word asks for it; with
+# anything else on the command line the lockdown goes ahead.
+if [ "${1:-}" = "--check" ]; then
+    failed=0
+    if printf '%s\n' "$LOCKDOWN_NFT" | nft -c -f -; then
+        echo "ok     the kernel accepts the lockdown rules"
+    else
+        echo "FAILED the kernel does not accept the lockdown rules"; failed=1
+    fi
+    if [ -n "$SNAPSHOT" ]; then
+        echo "ok     the present firewall can be saved to $SNAPSHOT"
+    else
+        echo "FAILED no safe place to save the present firewall: a lockdown could not be undone from it"; failed=1
+    fi
+    if rehearsal="$(mktemp /run/kaia-lockdown.XXXXXX.nft)"; then
+        rm -f -- "$rehearsal"
+    else
+        echo "FAILED cannot write below /run"; failed=1
+    fi
+    exit "$failed"
+fi
+
 logger -t kaia-lockdown "EMERGENCY LOCKDOWN ACTIVATED"
 
 # --- Snapshot the existing ruleset BEFORE destroying it ----------------------
@@ -162,9 +194,6 @@ if [ -n "$snapshot_tmp" ]; then rm -f -- "$snapshot_tmp"; fi
 
 # --- Contain ----------------------------------------------------------------
 # Apply the flush + replacement chains as one nftables batch transaction.
-# The table is named kaia_lockdown, not "filter": Arch's stock /etc/nftables.conf
-# names its own table "inet filter", so an unlock tool that looked for or deleted
-# that name could not tell the lockdown from the host's real firewall.
 # Running individual commands after a successful flush can leave the host
 # without a firewall if a later add fails. Syntax-check first, then apply and
 # verify every drop-policy chain before claiming lockdown is active.
@@ -174,13 +203,7 @@ LOCKDOWN_RULES="$(mktemp /run/kaia-lockdown.XXXXXX.nft)" || {
 }
 trap 'rm -f "$LOCKDOWN_RULES"' EXIT
 
-cat > "$LOCKDOWN_RULES" <<'NFT'
-flush ruleset
-add table inet kaia_lockdown
-add chain inet kaia_lockdown input { type filter hook input priority 0; policy drop; }
-add chain inet kaia_lockdown forward { type filter hook forward priority 0; policy drop; }
-add chain inet kaia_lockdown output { type filter hook output priority 0; policy drop; }
-NFT
+printf '%s\n' "$LOCKDOWN_NFT" > "$LOCKDOWN_RULES"
 
 if ! nft -c -f "$LOCKDOWN_RULES"; then
     logger -t kaia-lockdown "ERROR: lockdown ruleset validation failed; current firewall left unchanged"

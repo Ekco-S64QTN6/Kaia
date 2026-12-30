@@ -5,7 +5,7 @@ from a writable location. The baseline learns every path that really ran for
 LEARNING_SECONDS (silently), then reports:
 
 * ``exec_unusual_location`` (high): a first-seen executable under /tmp, /var/tmp,
-  /dev/shm, /run/user, a home directory, or given by a relative path;
+  /dev/shm, /run/user, a home directory, or somewhere that cannot be placed;
 * ``exec_first_seen`` (low): any other first-seen executable (a new package
   binary, typically).
 
@@ -59,7 +59,9 @@ def baseline_key(path: str) -> str:
 
 
 def classify(path: str) -> str:
-    if not path.startswith("/") or "/../" in path or path.startswith(UNUSUAL_PREFIXES):
+    # The probe's path is absolute; one that is not could not be placed, and one
+    # with an escaped byte in it is a name made to look like another.
+    if not path.startswith("/") or "/../" in path or "\\x" in path or path.startswith(UNUSUAL_PREFIXES):
         return EVENT_UNUSUAL
     return EVENT_FIRST_SEEN
 
@@ -68,15 +70,20 @@ class ExecBaseline:
     """First-seen executables. Subclasses change what is remembered and how it is judged."""
 
     SOURCE = "exec_baseline"
-    # 2: only programs that started. Version 1 also learned every failed attempt,
-    # so its "known" paths include PATH candidates that never existed.
-    STATE_VERSION = 2
+    # 3: exact, absolute paths. Version 2 learned what was left of a path after the
+    # characters the display does not allow, and "./run" as if it were one program.
+    # Version 1 also learned every failed attempt.
+    STATE_VERSION = 3
 
     def key(self, path: str) -> str:
         return baseline_key(path)
 
     def judge(self, path: str) -> str:
         return classify(path)
+
+    def always_reported(self, path: str) -> bool:
+        """Whether a first sighting is reported even while everything else is still being learned."""
+        return False
 
     def __init__(self, state_path: Optional[str], log_event=None, clock=time.time,
                  learning_seconds: float = LEARNING_SECONDS):
@@ -147,7 +154,7 @@ class ExecBaseline:
             if len(self.known) >= MAX_KNOWN:
                 self.full = True
                 return None
-            if self._clock() - self.started_at < self.learning_seconds:
+            if self._clock() - self.started_at < self.learning_seconds and not self.always_reported(path):
                 self.known.add(key)
                 self._dirty = True
                 return None
@@ -168,7 +175,7 @@ class ExecBaseline:
             self._window = (start, count + 1)
             self.reported_today += 1
         actor = f"{comm} (PID {pid}, started by {parent})" if parent else f"{comm} (PID {pid})"
-        if event_type in (EVENT_UNUSUAL, EVENT_NET_SHELL):
+        if event_type in WARN_EVENTS:
             logger.warning("First-seen %s: %s (%s)", event_type, path, actor)
         log = self._log_event
         if log is None:
@@ -217,9 +224,10 @@ class ConnBaseline(ExecBaseline):
 
     SOURCE = "conn_baseline"
     NOUN = "program/port pairs"
-    # 2: real ports and program names. Version 1 read the destination before the
-    # kernel had filled it in, so all it ever learned was "<thread name>:0".
-    STATE_VERSION = 2
+    # 3: exact program names (a name with an odd character used to be learned as the
+    # name without it). 2: real ports and program names. Version 1 read the
+    # destination before the kernel had filled it in.
+    STATE_VERSION = 3
 
     @staticmethod
     def describe(program: str, address: str, port: int) -> str:
@@ -234,6 +242,107 @@ class ConnBaseline(ExecBaseline):
         return EVENT_NET_SHELL if SHELL_LIKE.fullmatch(program) else EVENT_NET_FIRST_SEEN
 
 
+# --- kernel code, io_uring and listening ports --------------------------------
+KERNEL_FILE_NAME = "kernel_baseline.json"
+EVENT_MODULE_FOREIGN = "kernel_module_foreign"
+EVENT_MODULE = "kernel_module_first_seen"
+EVENT_BPF = "bpf_program_first_seen"
+EVENT_IO_URING = "io_uring_first_seen"
+EVENT_LISTEN_SHELL = "listen_shell_first_seen"
+EVENT_LISTEN = "listen_first_seen"
+# struct module.taints: loaded by force, built outside the kernel tree, unsigned.
+MODULE_FOREIGN = (1 << 1) | (1 << 12) | (1 << 13)
+FIRST_DYNAMIC_PORT = 32768
+WARN_EVENTS = (EVENT_UNUSUAL, EVENT_NET_SHELL, EVENT_MODULE_FOREIGN, EVENT_BPF, EVENT_LISTEN_SHELL)
+
+
+class KernelBaseline(ExecBaseline):
+    """First-seen kernel modules, programs that load BPF or use io_uring, and listeners.
+
+    Observed as "module|name|taints", "bpf|program|type", "io_uring|program|" and
+    "listen|program|port|address". A rootkit has to do one of the first two; the
+    third hides file work from syscall probes (this module's included); the last
+    is a door. All of them are rare on a desktop and the same few programs do them
+    every day. A module from outside the kernel package is reported even during
+    learning, unless it was already loaded when the gate first ran.
+    """
+
+    SOURCE = "kernel_baseline"
+    NOUN = "kernel and listener facts"
+    STATE_VERSION = 1
+
+    def key(self, observed: str) -> str:
+        kind, name, rest = observed.split("|", 2)
+        if kind == "module":
+            return f"module|{name}"
+        name = re.sub(r"[0-9]+", "#", name)
+        if kind == "listen":
+            port = int(rest.split("|", 1)[0])
+            return f"listen|{name}|{port if port < FIRST_DYNAMIC_PORT else 'dynamic'}"
+        return f"{kind}|{name}"
+
+    def judge(self, observed: str) -> str:
+        kind, name, rest = observed.split("|", 2)
+        if kind == "module":
+            return EVENT_MODULE_FOREIGN if int(rest, 0) & MODULE_FOREIGN else EVENT_MODULE
+        if kind == "listen":
+            return EVENT_LISTEN_SHELL if SHELL_LIKE.fullmatch(name) else EVENT_LISTEN
+        return EVENT_BPF if kind == "bpf" else EVENT_IO_URING
+
+    def always_reported(self, observed: str) -> bool:
+        return self.judge(observed) == EVENT_MODULE_FOREIGN
+
+    def know_modules(self, names) -> None:
+        """What is loaded when the history begins is this host's normal state."""
+        if self.known:
+            return
+        with self._lock:
+            self.known.update(f"module|{name}" for name in names)
+            self._dirty = True
+
+
+class RareAlerts:
+    """Things with no learning period: each is reported, once per ``repeat`` seconds per key."""
+
+    MAX_KEYS = 2000
+
+    def __init__(self, log_event=None, clock=time.time, repeat: float = 86400.0, source: str = "ebpf_telemetry"):
+        self._log_event, self._clock, self.repeat, self.source = log_event, clock, repeat, source
+        self._lock = threading.Lock()
+        self._told = {}
+        self._window = (0.0, 0)
+        self.suppressed = 0
+
+    def report(self, event_type: str, key: str, actor: str, detail: str) -> bool:
+        now = self._clock()
+        with self._lock:
+            told = self._told.get((event_type, key))
+            if told is not None and now - told < self.repeat:
+                return False
+            start, count = self._window
+            if now - start >= 60:
+                start, count = now, 0
+            if count >= MAX_REPORTS_PER_MINUTE:
+                self.suppressed += 1          # not marked as told: it is reported when it comes again
+                self._window = (start, count)
+                return False
+            self._window = (start, count + 1)
+            self._told.pop((event_type, key), None)
+            self._told[(event_type, key)] = now
+            while len(self._told) > self.MAX_KEYS:
+                self._told.pop(next(iter(self._told)))
+        logger.warning("%s: %s: %s", event_type, actor, detail)
+        log = self._log_event
+        if log is None:
+            from security.db import log_security_event as log
+        try:
+            log(event_type=event_type, source=self.source, actor=actor[:200], payload_hash=detail[:300],
+                disposition="observed", session_id="system_protection")
+        except Exception as e:
+            logger.error("Could not record %s: %s", event_type, e)
+        return True
+
+
 # --- file deletion rates -----------------------------------------------------
 DELETE_FILE_NAME = "delete_rate_baseline.json"
 EVENT_MASS_DELETION = "mass_deletion"
@@ -244,16 +353,21 @@ DELETE_REPORT_COOLDOWN = 600  # per program
 
 
 class DeletionRateBaseline:
-    """Per-program peak unlinkat rate; a burst far above it is a wiper's shape.
+    """Per-program peak deletion rate; a burst far above it is a wiper's shape.
 
     Learns each program's highest deletions-per-window for LEARNING_SECONDS,
     then reports ``mass_deletion`` (high) once per program per cooldown when a
     window reaches max(DELETE_FLOOR, DELETE_FACTOR x learned peak). A reported
     burst then becomes the program's peak, as every other baseline learns what it
     has reported: a nightly rsync is news once, not every night. Counts come from
-    unlinkat syscall *attempts* (sys_enter), which is what a wiper issues.
+    unlink and unlinkat *attempts* (sys_enter), which is what a wiper issues.
     Alert-only.
     """
+
+    # 2: counted by program, unlink() included. Version 1 kept the peaks of thread
+    # names ("pool-12", "BunPool10"), which no program is called now, and never
+    # saw a program that deletes with unlink().
+    STATE_VERSION = 2
 
     def __init__(self, state_path: Optional[str], log_event=None, clock=time.time,
                  learning_seconds: float = LEARNING_SECONDS):
@@ -278,6 +392,9 @@ class DeletionRateBaseline:
             fd = os.open(self.state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             with os.fdopen(fd, "r", encoding="utf-8") as f:
                 doc = json.loads(f.read(4 * 1024 * 1024))
+            if doc.get("version", 1) != self.STATE_VERSION:
+                logger.warning("%s was learned by an older probe; learning starts again", self.state_path)
+                return
             if isinstance(doc.get("started_at"), (int, float)) and isinstance(doc.get("peaks"), dict):
                 self.started_at = float(doc["started_at"])
                 self.peaks = {k: int(v) for k, v in doc["peaks"].items()
@@ -292,7 +409,7 @@ class DeletionRateBaseline:
             return
         from security.control_health import write_snapshot
         with self._lock:
-            doc = {"started_at": self.started_at, "peaks": dict(self.peaks)}
+            doc = {"version": self.STATE_VERSION, "started_at": self.started_at, "peaks": dict(self.peaks)}
             self._dirty = False
         try:
             write_snapshot(self.state_path, doc, max_bytes=4 * 1024 * 1024)

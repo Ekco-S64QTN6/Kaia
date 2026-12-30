@@ -20,6 +20,10 @@ WorkingDirectory=__DEPLOY_DIR__
 Environment=KAIA_PROJECT_DIR=__DEPLOY_DIR__
 Environment=KAIA_STATE_DIR=__STATE_DIR__
 Environment=PYTHONPATH=__DEPLOY_DIR__:__DEPLOY_DIR__/core
+# Compiled code is made anew here at each start and read from nowhere else. A
+# .pyc in a __pycache__ directory runs in place of its source as long as it names
+# the source's date and size, and no hash of the source would show it.
+Environment=PYTHONPYCACHEPREFIX=/run/kaiacord/pycache
 # Signing secret, root-owned 0600. Never inline it here: an earlier version set
 # Environment=KAIA_CAPABILITY_TOKEN_SECRET=... in this tracked file, which put
 # the live capability-token signing key into public git history.

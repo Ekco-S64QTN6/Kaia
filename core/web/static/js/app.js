@@ -170,18 +170,19 @@ document.addEventListener('DOMContentLoaded', () => {
     setClass('st-alerts', 'stat-value', al ? 'bad' : '');
 
     // Levels from security/alert_levels.py, counted over the last 24 hours.
-    const ac = con.alert_counts_24h || {};
-    const crit = ac.critical || 0, high = ac.high || 0, med = ac.medium || 0;
-    setText('st-fim', `${crit} / ${high}`);
-    setClass('st-fim', 'stat-value', crit ? 'bad' : high ? 'warn' : '');
-    setText('st-fim-sub', `${med} medium`);
+    // null: the event history could not be read, which is not "no alerts".
+    const ac = con.alert_counts_24h;
+    const unread = !ac || typeof ac.critical !== 'number';
+    setText('st-fim', unread ? '-- / --' : `${ac.critical} / ${ac.high}`);
+    setClass('st-fim', 'stat-value', unread ? 'warn' : ac.critical ? 'bad' : ac.high ? 'warn' : '');
+    setText('st-fim-sub', unread ? 'events unreadable' : `${ac.medium} medium`);
 
     const rc = sec.rules_counts || ti.rules_counts || {};
     setText('st-blocks', ti.active_blocks ?? '--');
     // Host firewall drop/reject rules per hook (chain policies are not rules).
     setText('st-rules', `host fw: ${rc.input ?? '-'} in · ${rc.forward ?? '-'} fwd · ${rc.output ?? '-'} out`);
     setText('st-yara', sec.yara_rules_count ?? '--');
-    setClass('st-yara', 'stat-value', sec.yara_rules_count === 0 ? 'warn' : '');
+    setClass('st-yara', 'stat-value', sec.yara_rules_count ? '' : 'warn');
 
     const hp = ti.honeypot_status || {};
     setText('st-honeypot', hp.total_triggers ?? '--');
@@ -272,7 +273,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const about = [b.geo && b.geo !== 'Unknown' ? b.geo : '', ...(b.tags || []),
         (b.ports || []).length ? `ports ${b.ports.join(', ')}` : ''].filter(Boolean).join(' · ') || 'nothing on file';
       return `<tr><td>${esc(ip)}</td><td class="mid">${esc(about)}</td><td class="dim">${esc(b.blocked_at ? ago(b.blocked_at) : '--')}</td></tr>`;
-    }), 'No recent blocks');
+    }), ti.recent_blocks === null ? 'Cannot read the event history' : 'No recent blocks');
 
     const listen = snap.listening || [];
     tListen.render(listen.map((l) => (
@@ -286,13 +287,34 @@ document.addEventListener('DOMContentLoaded', () => {
       const who = [a.vendor, a.hostname].filter((x) => x && x.toLowerCase() !== 'unknown').join(' / ') || 'unknown';
       return `<tr><td>${esc(a.ip)}</td><td class="mid">${esc(a.mac)}</td><td class="mid">${esc(who)}</td>`
         + `<td class="dim">${esc(a.detection_vector)}</td><td class="dim">${esc(ago(a.last_seen))}</td></tr>`;
-    }), 'No LAN assets discovered');
+    }), ti.recent_assets === null ? 'Cannot read the device list' : 'No LAN assets discovered');
   }
 
   const alertAudio = new AlertAudio($('audio-toggle'));
 
+  // An open socket is not fresh data: the sender or one of its readers may have
+  // stopped. The dot is green only while snapshots arrive and all are current.
+  const STALL_MS = 10000;
+  let lastSnapshotAt = 0, stalePanes = [];
+  function renderLink() {
+    const quiet = Date.now() - lastSnapshotAt;
+    if (quiet > STALL_MS) {
+      $('conn-dot').className = 'dot red';
+      setText('conn-pill-text', lastSnapshotAt ? `NO DATA FOR ${Math.round(quiet / 1000)} S` : 'NO DATA');
+    } else if (stalePanes.length) {
+      $('conn-dot').className = 'dot yellow';
+      setText('conn-pill-text', `ONLINE, OLD: ${stalePanes.join(', ').replace(/_/g, ' ').toUpperCase()}`);
+    } else {
+      $('conn-dot').className = 'dot green';
+      setText('conn-pill-text', 'ONLINE');
+    }
+  }
+
   function handleSnapshot(snap) {
     if (!snap || typeof snap !== 'object') return;
+    lastSnapshotAt = Date.now();
+    stalePanes = Object.keys(snap.stale || {});
+    renderLink();
     alertAudio.observe(snap);
     renderHeader(snap);
     renderHost(snap);
@@ -305,13 +327,16 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // ── WebSocket (read-only telemetry) ──
-  let reconnectTimer = null;
+  let reconnectTimer = null, linkTimer = null;
   function connectTelemetry() {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${location.host}/ws`);
     ws.onopen = () => {
-      $('conn-dot').className = 'dot green';
-      setText('conn-pill-text', 'ONLINE');
+      $('conn-dot').className = 'dot yellow';
+      setText('conn-pill-text', 'WAITING FOR DATA');
+      lastSnapshotAt = Date.now();
+      clearInterval(linkTimer);
+      linkTimer = setInterval(renderLink, 2000);
       const r = avatarController.characterRenderer;
       if (r && r.setLink) r.setLink(true);
     };
@@ -323,6 +348,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     };
     ws.onclose = () => {
+      clearInterval(linkTimer);
       $('conn-dot').className = 'dot red';
       setText('conn-pill-text', 'OFFLINE (RECONNECTING)');
       const r = avatarController.characterRenderer;

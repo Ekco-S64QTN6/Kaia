@@ -104,7 +104,7 @@ def test_honeypot_reports_missing_inode_probe(monkeypatch):
     seen = {}
     monkeypatch.setattr(control_health, "report",
                         lambda name, state, detail="", heartbeat_interval=None: seen.__setitem__(name, (state, detail)))
-    fake = types.SimpleNamespace(decoys={"a": ""}, canary_paths=["f"])
+    fake = types.SimpleNamespace(decoys={"a": ""}, canary_paths=["f"], _watched={"a": (1, 2), "f": (1, 3)})
     ebpf = types.SimpleNamespace(bpf=object(), missing_probes={"security_file_open": "x"})
     HoneypotCoordinator._report_health(fake, ebpf, ["a", "f"], 2)
     assert seen["honeypot"][0] == "degraded" and "inode probe not attached" in seen["honeypot"][1]

@@ -34,9 +34,24 @@ STATE_FILENAME = "privilege_watch.json"
 STATE_VERSION = 1
 MAX_FILE_BYTES = 256 * 1024
 MAX_LINES_REPORTED = 12
-PRIVILEGED_GROUPS = frozenset({"root", "wheel", "sudo", "admin"})
+# The last five are root by another way (raw disks, containers, virtual machines).
+PRIVILEGED_GROUPS = frozenset({"root", "wheel", "sudo", "admin", "shadow", "disk", "docker", "lxd", "incus-admin"})
 
-_NOPASSWD = re.compile(r"\bNOPASSWD\s*:")
+_NOPASSWD = re.compile(r"\bNOPASSWD\s*:|^Defaults\b.*!\s*authenticate\b")
+_SUDO_INCLUDE = re.compile(r"^[@#]include(?:dir)?\s+(\S+)")
+
+
+def _is_sudo_comment(line: str) -> bool:
+    """In sudoers "#include" is a command and "#1001" is the user with that number."""
+    return line.startswith("#") and not re.match(r"#(?:include|-?\d)", line)
+
+
+def _is_root_number(field: str) -> bool:
+    """Whether the C library reads this uid or gid as 0 ("0", "00", "+0")."""
+    try:
+        return int(field) == 0
+    except ValueError:
+        return False
 
 
 def sudo_reads(name: str) -> bool:
@@ -182,17 +197,24 @@ class PrivilegeConfigWatcher:
         if role == "sudoers":
             for l in added:
                 s = l.strip()
-                if s and not s.startswith("#") and _NOPASSWD.search(s):
+                if not s or _is_sudo_comment(s):
+                    continue
+                if _NOPASSWD.search(s):
                     reasons.append(f"new passwordless sudo rule: {s[:160]}")
+                include = _SUDO_INCLUDE.match(s)
+                if include and include.group(1).strip('"').rstrip("/") != "/etc/sudoers.d":
+                    reasons.append(f"sudo rules read from another place, which is not watched: {include.group(1)[:160]}")
         if role == "passwd":
             for l in added:
                 f = l.split(":")
-                if len(f) >= 3 and f[2] == "0" and f[0] != "root":
+                if len(f) >= 3 and _is_root_number(f[2]) and f[0] != "root":
                     reasons.append(f"new uid-0 account: {f[0]}")
+                if len(f) >= 3 and f[1] == "":
+                    reasons.append(f"account without a password: {f[0]}")
         if role == "group":
             for l in added:
                 f = l.split(":")
-                if len(f) >= 4 and f[0] in PRIVILEGED_GROUPS and f[3].strip():
+                if len(f) >= 4 and (f[0] in PRIVILEGED_GROUPS or _is_root_number(f[2])) and f[3].strip():
                     reasons.append(f"privileged group {f[0]} members now: {f[3].strip()[:120]}")
         return reasons
 
@@ -223,7 +245,10 @@ class PrivilegeConfigWatcher:
                         event_type="privilege_config_critical" if critical else "privilege_config_changed",
                         source="privilege_watch",
                         actor=f"{path} ({kind}{', while stopped' if while_stopped else ''})",
-                        payload_hash=((b or {}).get("sha256") or "deleted")[:32],
+                        payload_hash=(critical[0] if critical
+                                      else f"added: {added[0].strip()}" if added
+                                      else f"removed: {removed[0].strip()}" if removed
+                                      else ((b or {}).get("sha256") or "deleted")[:32])[:300],
                         disposition="observed",
                         session_id="system_protection",
                     )
@@ -256,6 +281,7 @@ class PrivilegeConfigWatcher:
         if self._state is None:
             return []
         current = self.snapshot()
+        self.blind_paths = sorted(p for p, e in current.items() if e["sha256"].startswith("unreadable:"))
         changes = self._report(self._state, current)
         if changes:
             self._save_state(current)

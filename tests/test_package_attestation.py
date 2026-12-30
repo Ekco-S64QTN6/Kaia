@@ -278,3 +278,58 @@ def test_stale_pacman_lock_is_reported_not_waited_on_silently(health):
     monitor._postponed(since)
     state, detail = health["package_attestation"][:2]
     assert state == "degraded" and "db.lck" in detail and "postponed for 32 min" in detail
+
+
+# --- links, start-up files, capabilities, missing records ---
+
+def _attest(root, **kw):
+    return pa.attest(fs_root=str(root), **kw)
+
+
+def test_a_replaced_python_link_is_found(tree):
+    _install(tree, "python-3.14-1", {"/usr/bin/python3.14": (b"py", 0o755)},
+             "./usr/bin/python3 time=1.0 mode=777 type=link link=python3.14\n")
+    os.symlink("python3.14", tree / "usr/bin/python3")
+    assert _attest(tree)["findings"] == []
+    (tree / "usr/bin/python3").unlink()
+    os.symlink("/tmp/python", tree / "usr/bin/python3")
+    finding = _attest(tree)["findings"][0]
+    assert finding["path"] == "/usr/bin/python3" and "/tmp/python" in finding["detail"]
+
+
+def test_start_up_files_are_checked_and_unowned_ones_found(tree):
+    _install(tree, "web-1-1", {"/usr/lib/systemd/system/web.service": (b"[Service]\n", 0o644)})
+    (tree / "opt").mkdir()
+    assert _attest(tree)["unowned_startup"] == []
+    (tree / "usr/lib/systemd/system/web.service").write_bytes(b"[Service]\nExecStart=/x\n")
+    (tree / "usr/lib/systemd/system/planted.service").write_bytes(b"[Service]\n")
+    report = _attest(tree)
+    assert [f["path"] for f in report["findings"]] == ["/usr/lib/systemd/system/web.service"]
+    assert report["unowned_startup"] == ["/usr/lib/systemd/system/planted.service"]
+    assert report["unowned_privileged"] == []
+
+
+def test_a_package_without_its_record_is_an_error_not_a_pass(tree):
+    (tree / "var/lib/pacman/local/sudo-1.9-1/mtree").unlink()
+    report = _attest(tree)
+    assert len(report["errors"]) == 1 and report["errors"][0].startswith("sudo-1.9-1")
+
+
+def test_a_capability_added_after_installation_is_found(tree, monkeypatch):
+    _install(tree, "python-3.14-1", {"/usr/bin/python3.14": (b"py", 0o755)})
+    target = tree / "usr/bin/python3.14"
+    monkeypatch.setattr(pa, "file_capabilities", lambda p: {"cap_setuid"} if p == str(target) else set())
+    desc = tree / "var/lib/pacman/local/python-3.14-1/desc"
+    installed = int(target.stat().st_ctime)
+    desc.write_text(f"%NAME%\npython\n\n%INSTALLDATE%\n{installed}\n\n")
+    assert _attest(tree)["findings"] == []         # it came with the package
+    desc.write_text(f"%NAME%\npython\n\n%INSTALLDATE%\n{installed - 86400}\n\n")
+    finding = _attest(tree)["findings"][0]
+    assert finding["path"] == "/usr/bin/python3.14" and "cap_setuid" in finding["detail"]
+
+
+def test_capability_bits_are_read_from_the_kernel_format(monkeypatch):
+    # struct vfs_ns_cap_data, little endian: magic|effective, permitted, inheritable, permitted high, inheritable high
+    raw = bytes.fromhex("01000002" "80000000" "00000000" "80000000" "00000000")
+    monkeypatch.setattr(pa.os, "getxattr", lambda *a, **kw: raw, raising=False)
+    assert pa.file_capabilities("/x") == {"cap_setuid", "cap_bpf"}

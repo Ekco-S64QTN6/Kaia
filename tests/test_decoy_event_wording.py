@@ -84,6 +84,7 @@ def test_health_says_when_no_reader_can_be_blocked(tmp_path, monkeypatch):
                         lambda name, state, detail="", heartbeat_interval=None: reports.__setitem__(name, (state, detail)))
     coordinator = HoneypotCoordinator()
     coordinator.decoys, coordinator.canary_paths = {"/a": ""}, []
+    coordinator._watched = {"/a": (1, 2)}
     engine = type("E", (), {"bpf": object(), "missing_probes": {}})()
     coordinator._report_health(engine, ["/a"], 1)
     state, detail = reports["honeypot"]

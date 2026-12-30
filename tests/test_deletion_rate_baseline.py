@@ -91,3 +91,13 @@ def test_peaks_persist_and_learning_does_not_restart(tmp_path):
 def test_gate_wiring():
     from pathlib import Path
     assert "ebpf.delete_baseline = DeletionRateBaseline(" in Path("security/policy_gate.py").read_text()
+
+
+def test_peaks_learned_under_thread_names_are_not_kept(tmp_path):
+    path = tmp_path / "d.json"
+    path.write_text('{"started_at": 1.0, "peaks": {"pool-12": 9000}}')
+    baseline = bb.DeletionRateBaseline(str(path), log_event=lambda **kw: None)
+    assert baseline.peaks == {} and baseline.health()[0] == "active"
+    baseline.observe("rm", "rm", 5)
+    baseline.persist(force=True)
+    assert bb.DeletionRateBaseline(str(path)).started_at == baseline.started_at

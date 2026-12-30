@@ -36,7 +36,8 @@ Modifying any of these trips the detector:
 | `kaia_dashboard.py`, `main.py`, `core/{kaia_cli,utils,web_bridge,gate_client,operator_commands,database_utils}.py` | Critical alert + audit event, no lockdown |
 | `scripts/kaia_restore_blocks.py`, `scripts/kaia_reset_history.py` | Critical alert + audit event, no lockdown |
 | `scripts/install_{canaries,decoys}.py`, `scripts/kaia-deploy-verify.sh` | Critical alert + audit event, no lockdown |
-| Health, package verification and vulnerability check scripts, installed services and timers | Critical alert + audit event, no lockdown |
+| Health, package verification, vulnerability and AUR check scripts, installed services and timers | Critical alert + audit event, no lockdown |
+| A file that would be imported in place of one of the gate's own modules | `import_shadowed`: critical alert, no lockdown |
 
 At runtime, a missing file, unexpected file type or hash mismatch triggers the listed
 response immediately. For temporary resource, I/O or SQLite lock errors the detector
@@ -51,9 +52,9 @@ files that *grant* privilege on the host:
 
 | Path | Logged as **critical** when |
 |---|---|
-| `/etc/sudoers`, every file in `/etc/sudoers.d/` | an added line contains `NOPASSWD:` |
-| `/etc/passwd` | a non-root account with uid 0 appears |
-| `/etc/group` | `root`, `wheel`, `sudo` or `admin` gains members |
+| `/etc/sudoers`, every file in `/etc/sudoers.d/` | an added rule contains `NOPASSWD:` or `!authenticate`, or includes a file from elsewhere. `#1001 ALL=…` is a rule for a user number, not a comment |
+| `/etc/passwd` | a non-root account with uid 0 (also written `00`) or without a password appears |
+| `/etc/group` | `root`, `wheel`, `sudo`, `admin` or another group that amounts to root (`docker`, `disk`, …) gains members |
 | `/etc/ld.so.preload` | it appears or gains a non-comment line |
 
 Any other change to those files is logged as an ordinary change. **Nothing here ever
@@ -88,6 +89,61 @@ curses pane show only the last two kinds, from the last 24 hours. Rows of the ol
 drops included, and are ignored. Not seen: credentials overwritten in place without
 `commit_creds()`, and capability-only gains.
 
+## What starts by itself (alert only)
+
+`security/persistence_watch.py` looks every minute at the places from which something is started
+without anybody asking: systemd units, drop-ins, generators and timers, udev rules, shell profiles,
+cron, PAM, polkit, D-Bus policy, autostart entries, module and library options, initramfs, kernel and
+pacman hooks, and the programs in `/usr/local/bin` and `/usr/local/sbin`. It keeps a fingerprint of each and reports a change once:
+
+| Event | Level | Meaning |
+|---|---|---|
+| `persistence_suspicious` | critical | what is new downloads and runs something, hides something, opens a shell to elsewhere, or changes how Kaia's own units run |
+| `program_shadowed` | high | a program in `/usr/local` has the name of a system one and is found first |
+| `persistence_changed` | medium | anything else new, changed or gone, with the new lines |
+| `persistence_packaged` | info | the file belongs to a pacman package |
+
+A change made while the gate was stopped is reported at the next start. The gate sees no home
+directories, so `kaia-notify` watches the owner's: autostart, user units, shell start-up files, SSH
+keys and configuration, and the configuration of paru and makepkg. It shows a change on the desktop and in
+`journalctl --user -u kaia-notify`. `KAIA_NOTIFY_HOME=0` turns that off.
+
+## What hides (alert only)
+
+`security/kernel_watch.py` compares what the kernel says in one place with what it says in another:
+programs that answer to their number and are missing from `/proc` (recent ones every minute, all
+numbers once an hour), mounts over `/proc/<pid>`, modules in only one of the two module lists, a
+kernel taint no loaded module explains, and objects pinned under `/sys/fs/bpf`. The names used by
+the AUR rootkit of June 2026 are `rootkit_trace` (critical).
+
+A kernel that is fully taken over can lie in both places. This finds the rootkits that hide from
+one list, which is most of the published ones.
+
+## Before building an AUR package
+
+An AUR recipe is a program written by a stranger that runs as you, and its install script runs as
+root. In June 2026 hundreds of abandoned packages were taken over and changed to fetch a rootkit.
+`kaia_aur_check.py` reads the recipe, the install script and the helper files, asks the AUR who
+maintains the package, and stops when it has changed hands since you last built it.
+
+```bash
+cd ~/.cache/paru/clone/some-package && /opt/kaia/scripts/kaia_aur_check.py   # one recipe
+/opt/kaia/scripts/kaia_aur_check.py --installed                              # those already installed
+```
+
+Exit 0: build it. Exit 1: read what is printed first. Exit 2: it could not look. To have paru ask
+before every build, put this in `~/.config/paru/paru.conf` (paru builds only on 0):
+
+```ini
+Include = /etc/paru.conf
+[bin]
+PreBuildCommand = /opt/kaia/scripts/kaia_aur_check.py
+```
+
+`--accept` lets exactly this recipe pass; any change to it is checked again. The question to the AUR
+names the package; `--offline` leaves it out. This is a reader, not a guarantee: a recipe can fetch a
+source that is bad in itself.
+
 ## Outbound TCP observations
 
 The eBPF probes read the requested destination at entry to
@@ -100,17 +156,24 @@ file that runs, not the name a thread gave itself. UDP is outside these probes' 
 
 `sched_process_exec` reports a program after the kernel has started it, with its parent. A name
 that a shell tried and did not find is not reported. Executables outside the package directories
-that were never seen before are `exec_first_seen` or `exec_unusual_location`.
+that were never seen before are `exec_first_seen` or `exec_unusual_location`. A program without a
+file (`memfd_create`, or deleted before it ran) is `exec_fileless`, high, at every new name.
 
-When the shape of what is learned changes, `exec_baseline.json` and `conn_baseline.json` start
-again: seven days of learning, during which nothing is reported as first seen.
+The same probes report a kernel module being loaded, a BPF program being loaded, the first use of
+io_uring by a program (it can read and connect without the system calls other probes watch) and a new
+listening port. The first week is learning; after that only what is new is an event.
+
+When the shape of what is learned changes, `exec_baseline.json`, `conn_baseline.json`,
+`delete_rate_baseline.json` and `kernel_baseline.json` start again: seven days of learning, during which nothing is reported as first seen.
 
 ## Desktop notifications
 
 `kaia-notify.service` is a systemd **user** unit. It starts with the desktop session of every member
 of group `kaiacord` and shows critical events at once, high events gathered by the hour, a control
-that failed or works again (after two minutes, so that a deployment is quiet), and one line a day
-after noon. It reads the event database and control health, and opens no network connection.
+that failed or works again (after two minutes, so that a deployment is quiet), a daily check that
+failed, a change to what starts by itself in the home directory, and one line a day
+after noon. It reads the event database, control health and the state of Kaia's units, and opens no
+network connection.
 
 ```bash
 systemctl --user status kaia-notify.service
@@ -135,6 +198,11 @@ package owns. Findings are recorded once each, as `package_file_altered` or
 `privileged_file_unowned` (CRITICAL) or `package_file_unverifiable`, and never trigger a
 response. Runs wait while pacman holds `db.lck`. A lock still there after 30 minutes (a killed pacman leaves it behind) turns the control `degraded`: remove the stale lock if no pacman is running. A mode or owner set by a package's own
 `/usr/lib/tmpfiles.d` rule is accepted; one from `/etc/tmpfiles.d` is reported.
+
+Also compared: symbolic links among those files, the units, udev rules and hooks that packages bring,
+and files in those vendor folders that no package owns (`startup_file_unowned`). A file capability
+that amounts to root is reported when it was set after the package was installed: pacman does not
+record capabilities, but the file's change time tells.
 
 On demand: `sudo /opt/kaia/scripts/kaia_package_attest.py` (exit 1 on any alteration). Daily, `kaia-package-verify.timer` runs the stronger check as an unprivileged dynamic user: each cached package archive's signature is verified with `gpgv` against pacman's keyring, and the critical files are compared with the signed archive's copies, so a file and its local record rewritten together are still caught (`differs_from_signed_package`, `record_differs_from_signed_package`). Packages whose archive is no longer cached are listed, not failed. A failure fails the unit, which the health check reports. The gate runs without `CAP_DAC_OVERRIDE`, so it cannot read execute-only files such as `/usr/lib/dbus-daemon-launch-helper` (mode 4110) and reports them `unverifiable`; the on-demand run as full root verifies them.
 `pacman -Qkk <pkg>` is the independent cross-check. The local database is not signed, so
@@ -191,7 +259,7 @@ because they are standing conditions of a host, not events.
 
 `kaia-health-check.timer` runs `scripts/kaia_health_check.py` every 5 minutes as an
 unprivileged dynamic user, outside the gate. It reads the file and the state of
-`kaia-policy-gate` and `kaia-restore-blocks`, and logs a summary plus one line per
+Kaia's services and timers (`security/unit_health.py`), and logs a summary plus one line per
 problem. Exit 1 (degraded) is a warning; exit 2 (failed, stale, the gate down or hung,
 or `kaia-restore-blocks` failed) fails the unit, so it appears in `systemctl --failed`.
 It never changes anything.
@@ -460,6 +528,9 @@ database and ledger before moving history. A registry copy error aborts the rese
 If a file move fails, the script tries to restore the originals. If that recovery fails,
 it leaves the gate stopped and prints the archive location for manual recovery.
 
+The records of what starts by itself (`persistence_watch.json`, `kernel_watch.json`) stay: they are
+the comparison with the past, not a history.
+
 ## Block persistence
 
 Blocks are refused for loopback, unspecified, multicast, broadcast and link-local
@@ -512,6 +583,12 @@ With no lockdown present it leaves the firewall alone.
 
 A reboot also clears a lockdown — nftables rules are runtime-only and ufw re-applies
 at boot — but that loses your session and tells you nothing about why it fired.
+
+## Rehearsing a lockdown
+
+`sudo /opt/kaia/scripts/kaia-lockdown.sh --check` asks the kernel whether it would accept the lockdown
+rules, and checks that the present firewall could be saved first. It changes nothing. The drill
+(`kaia_drill.py`) runs it too. With any other argument, or none, the script locks down.
 
 ## Recovering from a lockdown
 

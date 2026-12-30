@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+### What starts by itself, and what hides, 2026-12-30
+
+A review of every file for soft failures, next to a look at what comparable projects watch and at
+the attacks of 2026: the poisoned AUR packages with their eBPF rootkit, VoidLink, Quasar Linux.
+
+**What is new**
+
+- **Start-up watch** (`persistence_watch`): systemd units and drop-ins, timers, udev rules, shell
+  profiles, cron, PAM, polkit, D-Bus services, autostart, module options, kernel hooks, `/usr/local`.
+  A change is reported once with what is new in it. Files that belong to a pacman package are only
+  noted. A line that downloads and runs something, or a program in `/usr/local/bin` that stands in
+  front of a system one, is a loud event. The desktop notifier watches the owner's home the same way,
+  because the gate cannot see homes.
+- **Hidden things** (`kernel_watch`): a process that answers but is missing from `/proc`, something
+  mounted over a process, modules that one kernel list has and another does not, a kernel taint that
+  no loaded module explains, and pinned BPF objects, with the names the AUR rootkit uses.
+- **New kernel probes:** programs run from memory (no file at all), kernel modules being loaded, BPF
+  programs being loaded by something new, first use of io_uring by a program, new listening ports, and
+  `unlink` beside `unlinkat`.
+- **`scripts/kaia_aur_check.py`** reads a PKGBUILD, its install script and helper files before they
+  are built, and stops on the patterns of the 2026 attacks or when a package has changed hands.
+  See [Operations](docs/OPERATIONS.md#before-building-an-aur-package).
+- Packages: failed transactions, unsigned packages and suspicious install scripts are reported; the
+  attestation also covers symbolic links, start-up files of packages, unowned files in vendor start-up
+  folders, file capabilities and `/opt`.
+- The host's own firewall: if its input chain stops dropping by default, that is an event.
+- `gateway_address_changed`: the router's address suddenly answers from another network card.
+- `kaia-lockdown.sh --check` rehearses a lockdown without changing anything, and the drill now also
+  proves that a program run from memory and a new start-up file are noticed.
+
+**What was wrong**
+
+- **A sudoers rule for a user number (`#1001 ALL=…`) was skipped as a comment.** It is a live rule.
+  `!authenticate`, includes from elsewhere, a second uid 0 written `00`, empty passwords and more
+  root-equivalent groups are recognised too.
+- **A bait file that is replaced was watched no longer.** The kernel watch follows the file, not the
+  name. The gate looks again every 30 seconds and says so.
+- **The displays showed zero for what they could not read.** Blocks, devices, alerts, firewall
+  counts and the file watch now say that they are unreadable, or off. A reader thread that failed
+  once stopped for good; it now goes on, and a pane that is not updated says for how long.
+  The web HUD stayed on ONLINE without receiving anything; it now measures its own silence.
+- **A device could name itself after another one:** a question on the network was taken for the
+  asker's own name. Only answers name a device.
+- The health check did not look at Kaia's timers. A timer that does not run looks like a check that
+  finds nothing. The desktop now also shows a failed daily check.
+- A deletion by `unlink` was not counted, long paths were shown cut without saying so, and a file name
+  with odd bytes could make its event disappear.
+- Compiled Python files beside the source run in its place if they name its date and size. No hash
+  of the source shows that. The gate now reads compiled code from its own folder under `/run` only.
+- `lockdown` typed in the web console ran at once. It now asks, as the terminal dashboard does.
+- A sensor that could not open a port, or lost contacts, still counted as fully working.
+
+**After deploying:** the program, connection and deletion baselines learn again for seven days,
+because they now learn full paths. The new kernel baseline learns in the same time.
+
 ### Second review, tripwires and notifications, 2026-12-29
 
 A review of the whole program against copies of the live state, with the real gate running under

@@ -213,8 +213,8 @@ def test_passive_discovery_decoding():
     # Test DNS name decoding from simple payload
     # format: \x03www\x06google\x03com\x00
     dns_payload = b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"\x03www\x06google\x03com\x00"
-    dns_name = engine._parse_dns_name(dns_payload, offset=12)
-    assert dns_name == "www.google.com"
+    labels, end = engine._read_dns_name(dns_payload, 12)
+    assert b".".join(labels) == b"www.google.com" and end == len(dns_payload)
 
 
 def test_lockdown_trigger_uses_managed_unit_then_mocked_fallback(tmp_path):

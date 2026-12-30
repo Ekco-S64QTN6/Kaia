@@ -88,6 +88,21 @@ class SentinelTerminalConsole {
       this.clear();
       return;
     }
+    // One word cuts the network off; the terminal dashboard asks first as well.
+    const confirmed = this.lockdownAsked && /^y(es)?$/i.test(cmdLine);
+    if (this.lockdownAsked && !confirmed) {
+      this.lockdownAsked = false;
+      this.appendLines(['<span class="term-text">Lockdown aborted.</span>']);
+      return;
+    }
+    this.lockdownAsked = false;
+    if (confirmed) {
+      cmdLine = 'lockdown';
+    } else if (cmdLine.toLowerCase() === 'lockdown') {
+      this.lockdownAsked = true;
+      this.appendLines(['<span class="term-yellow term-bold">Emergency lockdown cuts network access. Continue? [y/N]</span>']);
+      return;
+    }
 
     try {
       const resp = await fetch('/api/command', {

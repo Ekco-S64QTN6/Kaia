@@ -122,13 +122,29 @@ def drop_rule_counts(ruleset: str) -> dict:
     return counts
 
 
-def write_state(path: str, success: bool, ruleset: str, now: Optional[float] = None) -> None:
+def input_default(ruleset: str) -> Optional[str]:
+    """"drop" when a table of the host's own refuses what no rule allows, else "accept".
+
+    Kaia's own tables do not count: they block single addresses, or everything.
+    """
+    ours = False
+    default = "accept"
+    for line in (ruleset or "").splitlines():
+        if line.startswith("table "):
+            ours = " kaia_" in line
+        m = _HOOK.search(line)
+        if m and m.group(1) == "input" and not ours and re.search(r"\bpolicy\s+drop\b", line):
+            default = "drop"
+    return default
+
+
+def write_state(path: str, success: bool, ruleset: str, now: Optional[float] = None, guarded: bool = False) -> None:
     """Atomic same-directory replace; never follows a symlink at either path."""
     if len(ruleset.encode("utf-8")) > MAX_RULESET_BYTES:
         raise ValueError("ruleset exceeds snapshot limit")
     control_health.write_snapshot(path, {
         "written_at": time.time() if now is None else now,
-        "success": bool(success), "ruleset": ruleset,
+        "success": bool(success), "ruleset": ruleset, "guarded": bool(guarded),
     }, max_bytes=MAX_FILE_BYTES)
 
 
@@ -147,8 +163,17 @@ def read_state(path: str, now: Optional[float] = None, max_age: float = MAX_AGE)
 class FirewallStateMonitor:
     """Inside the gate: read the ruleset every interval and publish it."""
 
-    def __init__(self, path: str, read_ruleset, interval: float = FIREWALL_STATE_INTERVAL):
+    EVENT_DOWN = "host_firewall_down"
+
+    def __init__(self, path: str, read_ruleset, interval: float = FIREWALL_STATE_INTERVAL, log_event=None):
         self.path = path
+        self._log_event = log_event
+        # Whether this host's firewall is known to refuse by default. Remembered
+        # in the published file, so an outage across a restart is noticed too.
+        previous = control_health.read_live_document(path, time.time(), float("inf"), MAX_FILE_BYTES)
+        self.guarded = bool((previous or {}).get("guarded"))
+        self._open_since = 0      # reads in a row without that default
+        self._told_open = False
         self._read = read_ruleset   # () -> (success, stdout, stderr)
         self.interval = interval
         self._stop = threading.Event()
@@ -161,11 +186,12 @@ class FirewallStateMonitor:
             success, stdout, stderr = False, "", str(e)
         try:
             try:
-                write_state(self.path, success, stdout if success else "")
+                self._check_guard(success, stdout)
+                write_state(self.path, success, stdout if success else "", guarded=self.guarded)
             except ValueError as exc:
                 # Publishing a prefix could hide a lockdown table at the end.
                 success, stderr = False, str(exc)
-                write_state(self.path, False, "")
+                write_state(self.path, False, "", guarded=self.guarded)
         except Exception as e:
             if not self._failing:
                 logger.error("Could not publish firewall state to %s: %s", self.path, e)
@@ -180,8 +206,37 @@ class FirewallStateMonitor:
         lockdown = lockdown_state_from_ruleset(True, stdout)
         detail = (("LOCKDOWN ACTIVE (table inet kaia_lockdown)" if lockdown == "active" else "no lockdown")
                   + f"; {kaia_block_rule_count(stdout)} Kaia block rules")
-        control_health.report("firewall", "active", detail, heartbeat_interval=self.interval)
+        state = "active"
+        if self._open_since > 1:
+            state = "degraded"
+            detail = "the host firewall no longer refuses connections by default (sudo systemctl restart nftables); " + detail
+        elif input_default(stdout) == "drop":
+            detail += "; connections are refused unless a rule allows them"
+        control_health.report("firewall", state, detail, heartbeat_interval=self.interval)
         control_health.heartbeat("firewall")
+
+    def _check_guard(self, success: bool, ruleset: str) -> None:
+        """Say once when a default refusal that was there is gone."""
+        if not success:
+            return
+        if input_default(ruleset) == "drop":
+            self.guarded, self._open_since, self._told_open = True, 0, False
+            return
+        if not self.guarded or lockdown_state_from_ruleset(True, ruleset) == "active":
+            self._open_since = 0
+            return
+        # Restarting the firewall empties it for a moment: two reads in a row count.
+        self._open_since += 1
+        if self._open_since < 2 or self._told_open:
+            return
+        self._told_open = True
+        logger.critical("The host firewall no longer refuses connections by default")
+        log = self._log_event
+        if log is None:
+            from security.db import log_security_event as log
+        log(event_type=self.EVENT_DOWN, source="firewall_state", actor="nftables",
+            payload_hash="the rule set had an input chain with the default 'drop', and has none now",
+            disposition="observed", session_id="system_protection")
 
     def _run(self) -> None:
         while not self._stop.wait(self.interval):
