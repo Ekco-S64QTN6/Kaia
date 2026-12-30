@@ -36,6 +36,7 @@ def test_collect_blocks_rejects_invalid_protocol_and_port(tmp_path):
         json.dumps(_record(protocol="icmp")) + "\n" +
         json.dumps(_record(protocol="tcp", port=70000)) + "\n" +
         json.dumps(_record(ip="not-an-ip")) + "\n" +
+        json.dumps(_record(ip="2001:db8::1%eth0")) + "\n" +
         json.dumps(_record(ip="198.51.100.5", protocol="tcp", port=443)) + "\n"
     )
 
@@ -249,3 +250,11 @@ def test_main_returns_failure_when_any_nft_restore_fails(monkeypatch, caplog):
 
     assert restore.main() == 1
     assert "mock nft failure" in caplog.text
+
+
+def test_replay_rejects_hard_linked_ledger(tmp_path):
+    ledger = tmp_path / "ledger"
+    ledger.write_text(json.dumps(_record()) + "\n")
+    (tmp_path / "alias").hardlink_to(ledger)
+    with pytest.raises(ValueError, match="single-link"):
+        collect_blocks(str(ledger))

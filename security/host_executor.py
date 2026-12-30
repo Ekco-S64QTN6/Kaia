@@ -27,6 +27,7 @@ SYSTEM_BINARIES = {
 ALLOWED_EXECUTABLES = frozenset(SYSTEM_BINARIES.values())
 import logging
 import config
+from security.firewall_state import parse_rule_address, validate_rule_scope
 
 
 # --- addresses a block must never target ---------------------------------
@@ -164,7 +165,9 @@ class HostExecutor:
             }
             if tuple(args) not in allowed_args:
                 return False, "", "Unsupported ip route diagnostics arguments; route mutations are forbidden"
-            cmd = [SYSTEM_BINARIES["ip"], "route"] + args
+            # Address family is a global ip option, before the route object.
+            split = 1 if args and args[0] in ("-4", "-6") else 0
+            cmd = [SYSTEM_BINARIES["ip"], *args[:split], "route", *args[split:]]
         elif query_type == "nft_list":
             if args:
                 return False, "", "nft_list does not accept arguments"
@@ -178,36 +181,61 @@ class HostExecutor:
         return HostExecutor._run_cmd(cmd)
 
     @staticmethod
+    def _drop_expression(address, protocol: str, port: int | None) -> list[str]:
+        family = "ip6" if address.version == 6 else "ip"
+        expression = [family, "saddr", address.compressed]
+        if port is not None:
+            expression.extend([protocol, "dport", str(port)])
+        return [*expression, "drop"]
+
+    @staticmethod
+    def _matching_rule_handle(sudo: list, expected: list[str], *, allow_missing: bool) -> tuple[str | None, str]:
+        """Find an exact Kaia rule. Inspection failure is distinct from absence."""
+        ok, stdout, stderr = HostExecutor._run_cmd(sudo + [
+            SYSTEM_BINARIES["nft"], "-a", "-n", "list", "chain", "inet",
+            config.NFT_BLOCK_TABLE, config.NFT_BLOCK_CHAIN,
+        ])
+        if not ok:
+            error = stderr or stdout
+            if "command executable not found:" in error.lower():
+                return None, f"Required nftables executable could not run: {error}"
+            if allow_missing and any(marker in error.lower() for marker in (
+                "no such file or directory", "does not exist", "no such table", "no such chain"
+            )):
+                return None, ""
+            return None, f"Failed to inspect Kaia firewall rules: {error}"
+
+        for line in stdout.splitlines():
+            expression, _, comment = line.partition("#")
+            terms = expression.split()
+            if len(terms) != len(expected) or terms[:2] != expected[:2] or terms[3:] != expected[3:]:
+                continue
+            # nft and Python can format IPv4-mapped IPv6 addresses differently.
+            try:
+                if parse_rule_address(terms[2]).compressed != expected[2]:
+                    continue
+            except ValueError:
+                continue
+            match = re.fullmatch(r"handle\s+(\d+)", comment.strip())
+            if not match:
+                return None, "Cannot identify the handle of a matching Kaia firewall rule."
+            return match.group(1), ""
+        return None, ""
+
+    @staticmethod
     def execute_mitigation(target_ip: str, protocol: str, port: int = None) -> tuple:
         """Adds an nftables drop rule for the IP."""
         try:
-            address = ipaddress.ip_address(target_ip)
-            target_ip = address.compressed
-        except (ValueError, TypeError):
-            return False, "", f"Invalid IP address format: {target_ip}"
-
-        # Never reinterpret an invalid protocol/port combination as an
-        # IP-wide block. That used to happen for protocol='icmp', or tcp/udp
-        # without a port, because the executor simply omitted the extra match.
-        if protocol not in ("all", "tcp", "udp"):
-            return False, "", f"Invalid protocol: {protocol}"
-        if isinstance(port, bool) or (port is not None and (
-            not isinstance(port, int) or not 1 <= port <= 65535
-        )):
-            return False, "", f"Invalid port: {port}"
-        if protocol == "all" and port is not None:
-            return False, "", "A port may only be specified with tcp or udp"
-        if protocol in ("tcp", "udp") and port is None:
-            return False, "", "A port is required when protocol is tcp or udp"
+            address = parse_rule_address(target_ip)
+            validate_rule_scope(protocol, port)
+        except ValueError as exc:
+            return False, "", str(exc)
+        target_ip = address.compressed
 
         protected = protected_block_reason(address)
         if protected:
             logger.error("Refusing to block %s: %s", target_ip, protected)
             return False, "", f"Refusing to block {target_ip}: {protected}"
-
-        # Detect address family so the rule uses the right selector.
-        is_v6 = address.version == 6
-        saddr_sel = "ip6" if is_v6 else "ip"
 
         table = config.NFT_BLOCK_TABLE
         chain = config.NFT_BLOCK_CHAIN
@@ -227,28 +255,30 @@ class HostExecutor:
         # ufw's filter hook (priority 0), and `policy accept` means it only ever
         # drops what we explicitly add. Flush/inspect with:
         #     nft list table inet kaia_block
-        # These commands must be idempotent: a table/chain already created
-        # by a prior block is normal, not a failure. Without nft's -exist,
-        # every block after the first fails and boot restore stops after one.
-        ensure_table = sudo + [SYSTEM_BINARIES["nft"], "-exist", "add", "table", "inet", table]
+        # Native nft "add" tolerates an existing table or chain. "create"
+        # requires a new object, and nft has no "-exist" option.
+        ensure_table = sudo + [SYSTEM_BINARIES["nft"], "add", "table", "inet", table]
         ok, _, err = HostExecutor._run_cmd(ensure_table)
         if not ok:
             return False, "", f"Failed to ensure nftables table '{table}': {err}"
 
         ensure_chain = sudo + [
-            SYSTEM_BINARIES["nft"], "-exist", "add", "chain", "inet", table, chain,
+            SYSTEM_BINARIES["nft"], "add", "chain", "inet", table, chain,
             f"{{ type filter hook input priority {prio}; policy accept; }}",
         ]
         ok, _, err = HostExecutor._run_cmd(ensure_chain)
         if not ok:
             return False, "", f"Failed to create nftables chain '{chain}': {err}"
 
-        cmd = sudo + [SYSTEM_BINARIES["nft"], "add", "rule", "inet", table, chain, saddr_sel, "saddr", target_ip]
-        if protocol in ["tcp", "udp"] and port:
-            cmd += [protocol, "dport", str(port)]
-        cmd += ["drop"]
-
-        return HostExecutor._run_cmd(cmd)
+        expression = HostExecutor._drop_expression(address, protocol, port)
+        handle, error = HostExecutor._matching_rule_handle(sudo, expression, allow_missing=False)
+        if error:
+            return False, "", error
+        if handle is not None:
+            return True, "Matching Kaia firewall rule already exists.", ""
+        return HostExecutor._run_cmd(sudo + [
+            SYSTEM_BINARIES["nft"], "add", "rule", "inet", table, chain, *expression,
+        ])
 
     @staticmethod
     def execute_unmitigation(target_ip: str, protocol: str = "all", port: int = None) -> tuple:
@@ -259,28 +289,11 @@ class HostExecutor:
         desired state; command/permission failures are reported as errors.
         """
         try:
-            address = ipaddress.ip_address(target_ip)
-            target_ip = address.compressed
-        except (ValueError, TypeError):
-            return False, "", f"Invalid IP address format: {target_ip}"
-
-        if protocol not in ("all", "tcp", "udp"):
-            return False, "", f"Invalid protocol: {protocol}"
-        if isinstance(port, bool) or (port is not None and (
-            not isinstance(port, int) or not 1 <= port <= 65535
-        )):
-            return False, "", f"Invalid port: {port}"
-        if protocol == "all" and port is not None:
-            return False, "", "A port may only be specified with tcp or udp"
-        if protocol in ("tcp", "udp") and port is None:
-            return False, "", "A port is required when protocol is tcp or udp"
-
-        family = "ip6" if address.version == 6 else "ip"
-        expected = [family, "saddr", target_ip]
-        if protocol in ("tcp", "udp"):
-            expected.extend([protocol, "dport", str(port)])
-        expected.append("drop")
-
+            address = parse_rule_address(target_ip)
+            validate_rule_scope(protocol, port)
+        except ValueError as exc:
+            return False, "", str(exc)
+        expected = HostExecutor._drop_expression(address, protocol, port)
         table = config.NFT_BLOCK_TABLE
         chain = config.NFT_BLOCK_CHAIN
         sudo = [] if os.geteuid() == 0 else [SYSTEM_BINARIES["sudo"]]
@@ -289,35 +302,10 @@ class HostExecutor:
 
         # Re-read after each deletion so stale handles or concurrent changes do
         # not cause a different rule to be deleted accidentally.
-        for _ in range(128):
-            ok, stdout, stderr = HostExecutor._run_cmd(
-                sudo + [nft, "-a", "list", "chain", "inet", table, chain]
-            )
-            if not ok:
-                error_text = (stderr or stdout).lower()
-                # _run_cmd reports a missing executable explicitly. Do not
-                # confuse that with nft successfully inspecting an absent
-                # Kaia table/chain; only the latter is idempotent success.
-                if "command executable not found:" in error_text:
-                    return False, "", f"Required nftables executable could not run: {stderr or stdout}"
-                if any(marker in error_text for marker in (
-                    "no such file or directory", "does not exist", "no such table", "no such chain"
-                )):
-                    return True, f"No matching Kaia firewall rule (removed {removed}).", ""
-                return False, "", f"Failed to inspect Kaia firewall rules: {stderr or stdout}"
-
-            match_handle = None
-            for line in stdout.splitlines():
-                expression, marker, comment = line.partition("#")
-                if not marker:
-                    continue
-                if expression.split() != expected:
-                    continue
-                handle_match = re.search(r"\bhandle\s+(\d+)\s*$", comment.strip())
-                if handle_match:
-                    match_handle = handle_match.group(1)
-                    break
-
+        while True:
+            match_handle, error = HostExecutor._matching_rule_handle(sudo, expected, allow_missing=True)
+            if error:
+                return False, "", error
             if match_handle is None:
                 message = (
                     f"Removed {removed} matching Kaia firewall rule(s)."
@@ -325,6 +313,8 @@ class HostExecutor:
                 )
                 return True, message, ""
 
+            if removed >= 128:
+                return False, "", "Refusing to continue: more than 128 duplicate matching firewall rules found."
             ok, _, stderr = HostExecutor._run_cmd(
                 sudo + [nft, "delete", "rule", "inet", table, chain, "handle", match_handle]
             )
@@ -332,8 +322,6 @@ class HostExecutor:
                 return False, "", f"Failed to delete matching firewall handle {match_handle}: {stderr}"
 
             removed += 1
-
-        return False, "", "Refusing to continue: more than 128 duplicate matching firewall rules found."
 
     @staticmethod
     def execute_service_control(service_name: str) -> tuple:

@@ -16,6 +16,7 @@ Zero-Trust Invariants:
 """
 
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -143,8 +144,7 @@ class ProcessSyscallSampler:
                         "timestamp": now,
                     })
             # Prune departed pids
-            if len(self._known_pids) > 1000:
-                self._known_pids = current_pids
+            self._known_pids = current_pids
         except Exception:
             pass
 
@@ -161,7 +161,6 @@ class HostIntrospector:
     """Cheap, cached host views for the dashboard: top processes and listening sockets."""
     PROC_TTL_SEC = 2.0
     SOCK_TTL_SEC = 5.0
-    LOOPBACK = ("127.", "::1", "localhost")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -226,13 +225,18 @@ class HostIntrospector:
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
                         name = None
                 ip = c.laddr.ip
+                try:
+                    address = ipaddress.ip_address(ip)
+                    loopback = (getattr(address, "ipv4_mapped", None) or address).is_loopback
+                except ValueError:
+                    loopback = ip == "localhost"
                 rows.append({
                     "proto": "tcp" if is_tcp else "udp",
                     "ip": ip,
                     "port": c.laddr.port,
                     "pid": c.pid,
                     "process": name,
-                    "exposed": not ip.startswith(self.LOOPBACK),
+                    "exposed": not loopback,
                 })
             rows.sort(key=lambda r: (not r["exposed"], r["port"]))
             self._listen, self._listen_at = rows, time.time()
@@ -492,8 +496,6 @@ def serialize_snapshot(
 
     lockdown_active = snap.system_security.get("lockdown_active", False)
     gate_running = snap.system_security.get("gate_running", False)
-    sentinel_alerts = snap.containment.get("sentinel_alerts", 0)
-    tokens_rejected = snap.system_security.get("tokens_rejected", 0)
     lps = snap.lps
 
     recent = state_tracker.observe(snap) if state_tracker else {

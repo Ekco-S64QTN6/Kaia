@@ -14,6 +14,7 @@ Pure parsing helpers live here too. Importable without ``core.config``.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -30,9 +31,32 @@ FIREWALL_STATE_INTERVAL = 10.0
 MAX_AGE = 3 * FIREWALL_STATE_INTERVAL
 MAX_RULESET_BYTES = 2 * 1024 * 1024
 MAX_FILE_BYTES = MAX_RULESET_BYTES + 64 * 1024
+MAX_LEDGER_LINE_BYTES = 16 * 1024  # Shared by the gate writer and boot replay.
 
 LOCKDOWN_TABLE_RE = re.compile(r"^\s*table\s+inet\s+kaia_lockdown\s*\{")
 KAIA_BLOCK_TABLE_RE = re.compile(r"^\s*table\s+inet\s+kaia_block\s*\{")
+
+
+def parse_rule_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Kaia rules match one host address. They have no interface/zone selector."""
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("Invalid IP address: expected an IPv4 or IPv6 literal without a zone")
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise ValueError("Invalid IP address: expected an IPv4 or IPv6 literal") from exc
+
+
+def validate_rule_scope(protocol: str, port: int | None) -> None:
+    """Keep exact removal and creation in agreement, including direct executor calls."""
+    if protocol not in ("all", "tcp", "udp"):
+        raise ValueError("Invalid protocol")
+    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+        raise ValueError("Invalid port")
+    if protocol == "all" and port is not None:
+        raise ValueError("A port may only be specified with tcp or udp")
+    if protocol != "all" and port is None:
+        raise ValueError("A port is required when protocol is tcp or udp")
 
 
 def lockdown_state_from_ruleset(success: bool, ruleset: str) -> str:

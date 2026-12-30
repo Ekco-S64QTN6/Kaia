@@ -437,3 +437,26 @@ def test_fim_without_cap_sys_admin_is_off_by_design_other_failures_degraded():
     assert '"fim", "off"' in block.split("else:")[0]
     assert '"fim", "degraded"' in block.split("else:")[1][:400]
     assert "self.start_errno = errno" in (ROOT / "security/fim_daemon.py").read_text()
+
+
+@pytest.mark.parametrize("controls", [
+    {},
+    {"broken": None, "valid": {"state": "active"}},
+    {"monitor": {"state": "active", "heartbeat_interval": 10, "last_heartbeat": None}},
+    {"monitor": {"state": "active", "heartbeat_interval": 10, "last_heartbeat": 99999}},
+    {"monitor": {"state": "active", "heartbeat_interval": float("inf")}},
+    {"monitor": {"state": "active", "heartbeat_interval": 10, "last_heartbeat": float("nan")}},
+    {str(i): {"state": "active"} for i in range(control_health.MAX_CONTROLS + 1)},
+])
+def test_checker_never_returns_success_for_incomplete_health(tmp_path, controls):
+    report = _checker().run(_published(tmp_path, controls), check_units=False, now=1001)
+    assert report["exit_status"] == 2
+    assert report["problem"] or any(c["state"] == "failed" for c in report["controls"])
+
+
+@pytest.mark.parametrize("bad_timestamp", [float("nan"), float("inf"), 10 ** 500])
+def test_malformed_time_fails_with_serializable_diagnostic(tmp_path, bad_timestamp):
+    path = _published(tmp_path, {"test": {"state": "active"}}, written_at=bad_timestamp)
+    report = _checker().run(path, check_units=False, now=1001)
+    assert report["exit_status"] == 2 and report["problem"]
+    json.dumps(report, allow_nan=False)

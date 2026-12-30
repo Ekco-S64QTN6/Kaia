@@ -23,7 +23,7 @@ def _help_commands():
 
 def _example(usage: str) -> str:
     fill = {"<ip>": "203.0.113.9", "<service>": "ollama", "<name>": "demo_rule",
-            "<ioc>": "evil.example", "[mitre]": "", "[--since <Nh>]": ""}
+            "<ioc>": "evil.example", "[mitre]": "", "[--since <Nh>]": "", "[protocol/port]": "tcp/443"}
     for k, v in fill.items():
         usage = usage.replace(k, v)
     return " ".join(usage.split())
@@ -95,3 +95,14 @@ def test_add_rule_denial_is_reported(monkeypatch):
     monkeypatch.setattr(wb, "send_policy_gate_ipc", lambda *a: (False, {"message": "Validation failed: bad name"}))
     out = wb.dispatch_operator_command("add rule ../x evil.example")
     assert out["success"] is False and "Validation failed" in out["lines"][0]
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("none", "unavailable"), ("stale_cache", "stale"), ("api-not-found", "no record")
+])
+def test_check_threat_distinguishes_outage_from_negative_result(monkeypatch, source, expected):
+    from security import threat_intel
+    monkeypatch.setattr(threat_intel, "get_ip_reputation", lambda ip: {})
+    monkeypatch.setattr(threat_intel, "lookup_internetdb", lambda ip: {"found": False, "source": source})
+    out = wb.dispatch_operator_command("check threat 203.0.113.9")
+    assert expected in " ".join(out["lines"]).lower()

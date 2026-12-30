@@ -169,7 +169,15 @@ def test_restart_frequency_reservation_is_atomic_under_concurrency(tmp_path, mon
         ).fetchone()[0]
     assert count == 3
 
-def test_restart_service_denied_when_health_probe_is_missing_or_malformed(gate, monkeypatch):
+@pytest.mark.parametrize("status", [
+    {},
+    {"load_state": "unknown", "active_state": "unknown", "sub_state": "unknown"},
+    {"load_state": "not-found", "active_state": "inactive", "sub_state": "dead"},
+    {"load_state": "loaded", "active_state": "activating", "sub_state": "start"},
+    {"load_state": "loaded", "active_state": "active", "sub_state": "unknown"},
+    {"load_state": "loaded", "active_state": "failed", "sub_state": []},
+])
+def test_restart_service_denied_when_health_probe_is_missing_or_malformed(gate, monkeypatch, status):
     import config
     from security import telemetry_daemon
     from security.host_executor import HostExecutor
@@ -182,7 +190,7 @@ def test_restart_service_denied_when_health_probe_is_missing_or_malformed(gate, 
     )
     monkeypatch.setattr(
         telemetry_daemon, "get_systemd_unit_status",
-        lambda name: {},
+        lambda name: status,
     )
     monkeypatch.setattr(
         HostExecutor, "execute_service_control",

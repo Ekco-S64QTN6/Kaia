@@ -110,7 +110,7 @@ def test_sqlite_prefix_hash_cannot_be_aliased_by_delimiter_text(tmp_path):
         conn.close()
 
     detector = td.TamperDetector()
-    before = detector._compute_sqlite_prefix_hash(str(path), 1)
+    before = detector._sqlite_hashes(str(path), 1)[0]
     conn = sqlite3.connect(path)
     try:
         conn.execute(
@@ -121,7 +121,7 @@ def test_sqlite_prefix_hash_cannot_be_aliased_by_delimiter_text(tmp_path):
     finally:
         conn.close()
 
-    after = detector._compute_sqlite_prefix_hash(str(path), 1)
+    after = detector._sqlite_hashes(str(path), 1)[0]
     assert before and after
     assert before != after
 
@@ -259,3 +259,138 @@ def test_baseline_writer_rejects_untrusted_existing_baseline_before_diff_or_repl
     assert symlink_guard < existing_check < previous_diff < atomic_replace
     assert "baseline_links=" in script
     assert "trusted baseline must be root-owned, private and single-link" in script
+
+
+def test_deployment_and_timer_entry_points_are_protected():
+    import re
+    from pathlib import Path
+
+    root = Path(config.WORKSPACE_DIR)
+    watched = {Path(p) for p in td.TamperDetector().immutable_files}
+    scripts = root / "scripts"
+    required = {scripts / "kaia-deploy-verify.sh", root / "core/database_utils.py"}
+    for source in [*scripts.glob("*.service"), scripts / "install_services.sh", scripts / "kaia-deploy-verify.sh"]:
+        for line in source.read_text().splitlines():
+            if not line.lstrip().startswith("#"):
+                required.update(root / path for path in re.findall(r"(?:security|scripts)/[\w-]+\.(?:py|sh)\b", line))
+    assert not required - watched
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    import security.db
+    from security import policy_gate
+
+    ledger = tmp_path / "ledger"
+    db = tmp_path / "events.db"
+    code = tmp_path / "security" / "control.py"
+    code.parent.mkdir()
+    code.write_text("original")
+    monkeypatch.setattr(config, "SECURITY_DB_PATH", str(db))
+    monkeypatch.setattr(config, "TRUSTED_BASELINE_PATH", str(tmp_path / "no-baseline"))
+    monkeypatch.setattr(config, "WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "TAMPER_ENFORCE", True)
+    monkeypatch.setenv("KAIA_PRIVILEGE_WATCH", "0")
+    monkeypatch.setattr(td.control_health, "_registry", td.control_health.ControlHealth())
+    security.db.initialize_db()
+    detector = td.TamperDetector()
+    detector.immutable_files = [str(code)]
+    detector.append_only_files = [str(ledger)]
+    detector.sqlite_append_only_files = [str(db)]
+    detector.events, detector.lockdowns = [], []
+    monkeypatch.setattr(policy_gate, "trigger_lockdown", detector.lockdowns.append)
+    monkeypatch.setattr(td, "log_security_event", lambda **kw: detector.events.append(kw["event_type"]))
+    monkeypatch.setattr(detector, "_run", lambda: None)
+    detector.start()
+    yield detector, ledger, db, code
+    detector.stop()
+
+
+@pytest.mark.parametrize("truncate", [True, False])
+def test_append_only_history_grows_after_startup_and_never_learns_changes(runtime, truncate):
+    from contextlib import closing
+
+    detector, ledger, db, _ = runtime
+    with closing(sqlite3.connect(db)) as conn:
+        for i in range(2):
+            with ledger.open("ab") as f:
+                f.write(b'{"result":"approved"}\n')
+            conn.execute("INSERT INTO security_events VALUES (?, 't','e','s','a','h','d','sid')", (str(i),))
+            conn.commit()
+            detector.check_integrity()
+        assert detector.events == []
+        trusted = detector._baselines.copy()
+        original = ledger.read_bytes()
+        ledger.write_bytes(original[:len(original)//2] if truncate else original.replace(b"approved", b"rejected"))
+        conn.execute("DELETE FROM security_events WHERE rowid=2" if truncate
+                     else "UPDATE security_events SET actor='other' WHERE rowid=2")
+        conn.commit()
+        detector.check_integrity()
+        detector.check_integrity()
+        assert detector.events == ["tamper_detected", "tamper_detected"]
+        assert trusted == detector._baselines
+        assert not detector.lockdowns
+
+
+def test_transient_read_errors_do_not_lock_the_host(runtime, monkeypatch):
+    import errno
+    detector, _, _, code = runtime
+    real = os.open
+    failures = [1]
+
+    def sometimes_unavailable(path, *args, **kwargs):
+        if str(path) == str(code) and failures:
+            failures.pop()
+            raise OSError(errno.EMFILE, "temporary descriptor shortage")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", sometimes_unavailable)
+    detector.check_integrity()
+    assert detector.events == [] and not detector.lockdowns
+    failures.extend([1, 1])
+    detector.check_integrity()
+    assert detector.events == ["tamper_unverifiable"] and not detector.lockdowns
+    health = td.control_health.registry()
+    status = health.snapshot()["controls"]["tamper_detection"]
+    assert status["state"] == "degraded" and str(code) in status["detail"]
+    detector.check_integrity()
+    assert not detector.lockdowns
+    assert health.snapshot()["controls"]["tamper_detection"]["detail"] == detector._normal_health[1]
+    code.write_text("modified")
+    detector.check_integrity()
+    assert detector.events[-1] == "tamper_detected" and len(detector.lockdowns) == 1
+    assert health.snapshot()["controls"]["tamper_detection"]["state"] == "failed"
+
+
+def test_persistent_io_failure_escalates_once_and_recovers(runtime, monkeypatch):
+    import errno
+    detector, _, _, code = runtime
+    real = os.open
+
+    def unreadable(path, *args, **kwargs):
+        if str(path) == str(code):
+            raise OSError(errno.EIO, "read failure")
+        return real(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", unreadable)
+        for _ in range(4):
+            detector.check_integrity()
+        assert detector.events == ["tamper_unverifiable", "tamper_detected"]
+        assert len(detector.lockdowns) == 1
+    detector.check_integrity()
+    assert not detector._fired
+
+
+@pytest.mark.parametrize("replacement", ["deleted", "symlink", "fifo"])
+def test_protected_file_disappearance_still_acts_immediately(runtime, replacement):
+    detector, _, _, code = runtime
+    code.unlink()
+    if replacement == "symlink":
+        other = code.with_suffix(".other")
+        other.write_text("original")
+        code.symlink_to(other)
+    elif replacement == "fifo":
+        os.mkfifo(code)
+    detector.check_integrity()
+    assert detector.events == ["tamper_detected"] and len(detector.lockdowns) == 1

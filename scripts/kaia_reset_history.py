@@ -165,7 +165,7 @@ def main(argv=None) -> int:
         print("Kaia has active IP blocks, which boot replay rebuilds from the ledger:")
         for b in blocks:
             print(f"  {b['target_ip']} {b['protocol']} {b['port'] or ''}")
-        print("Unblock them first (HUD console: unblock <ip>), or keep the history.")
+        print("Keep the history or remove each exact rule with unblock <ip> [protocol/port].")
         return 1
     if not args.yes and input("Archive the event history and the ledger and start fresh? [y/N] ").strip().lower() != "y":
         print("nothing changed")

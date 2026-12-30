@@ -98,7 +98,7 @@ Categories:
 - "command": For requests to run terminal commands (e.g., "list files", "check running processes", "change directory").
 - "run_script": For explicit requests to execute a specific script file (e.g., "run my_script.sh", "execute cleanup.py").
 - "knowledge_query": For questions that require information retrieval from a knowledge base (e.g., "What is...", "Explain...", "According to...", "Summarize...", "List all books...", "Can you pull text from X.pdf?").
-- "sql": For complex database queries requiring SQL joins/aggregations on `facts`, `interaction_history`, `user_preferences` tables.
+- "sql": For listing, filtering or counting personal facts, interactions, or preferences. Keep the user's question as content.
 - "retrieve_data": For simple retrieval of stored personal data ("What are my preferences?", "List my facts", "What do you know about me?", "List history?").
 - "store_data": For requests to remember information ("Remember that...", "My favorite food is...").
 - "system_status": For requests about system health ("show system status", "how is my computer doing", "status kaia").

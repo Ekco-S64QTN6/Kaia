@@ -1,4 +1,7 @@
+import errno
 import os
+import sqlite3
+from contextlib import closing
 import json
 import sys
 import time
@@ -9,13 +12,26 @@ import re
 import stat
 from pathlib import Path
 import config
-from security.db import log_security_event
+from security.db import log_security_event, open_audit_ledger
 from security import control_health
 
 # Seconds between integrity checks; also the tamper_detection heartbeat interval.
 TAMPER_CHECK_INTERVAL = 30.0
+UNVERIFIABLE_PASSES = 3
+TRANSIENT_ERRORS = {errno.EIO, errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ESTALE, errno.EAGAIN}
 
 logger = logging.getLogger(__name__)
+
+
+def _is_transient_read_error(exc: Exception) -> bool:
+    if isinstance(exc, OSError):
+        return exc.errno in TRANSIENT_ERRORS
+    if isinstance(exc, sqlite3.OperationalError):
+        # The low byte of an extended result code is the primary SQLite error.
+        primary = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        return primary in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR)
+    return False
+
 
 class TamperDetector:
     def __init__(self):
@@ -27,6 +43,8 @@ class TamperDetector:
         # produces one lockdown instead of one every check interval.
         # filepath -> the observed state that fired (hash, or "missing").
         self._fired = {}
+        self._unreadable = {}
+        self._normal_health = ("degraded", "baseline not established")
         # Timestamps of recent lockdown triggers, for the circuit breaker.
         self._lockdown_times = []
         # Alert-only watch on sudoers/passwd/group/ld.so.preload, created in
@@ -42,11 +60,18 @@ class TamperDetector:
             os.path.join(workspace, "main.py"),
             # Keep the command paths covered as they move out of the two
             # entry points. These use the same alert policy as the UIs.
+            os.path.join(workspace, "core", "database_utils.py"),
             os.path.join(workspace, "core", "gate_client.py"),
             os.path.join(workspace, "core", "operator_commands.py"),
             os.path.join(workspace, "core", "kaia_cli.py"),
             os.path.join(workspace, "core", "utils.py"),
             os.path.join(workspace, "core", "web_bridge.py"),
+            os.path.join(workspace, "scripts", "install_canaries.py"),
+            os.path.join(workspace, "scripts", "install_decoys.py"),
+            os.path.join(workspace, "scripts", "kaia-deploy-verify.sh"),
+            os.path.join(workspace, "scripts", "kaia_health_check.py"),
+            os.path.join(workspace, "scripts", "kaia_package_attest.py"),
+            os.path.join(workspace, "scripts", "kaia_vuln_check.py"),
             os.path.join(workspace, "scripts", "kaia_restore_blocks.py"),
             os.path.join(workspace, "scripts", "kaia_reset_history.py"),
             os.path.join(workspace, "scripts", "kaia-lockdown.sh"),
@@ -174,111 +199,56 @@ class TamperDetector:
         logger.info(f"Loaded {len(trusted)} trusted hashes from {path}")
         return trusted
 
-    def _compute_sha256(self, filepath: str, limit: int = None) -> str:
-        """Hash a regular file via a no-follow descriptor with bounded memory."""
-        if limit is not None and limit < 0:
-            logger.error("Invalid negative SHA-256 byte limit %r for %s", limit, filepath)
-            return ""
-
-        digest = hashlib.sha256()
-        chunk_size = 1024 * 1024
-        fd = None
+    @staticmethod
+    def _file_hashes(filepath: str, prefix: int | None = None) -> tuple[str, str, int]:
+        """Hash the old prefix and the whole file in one pass on one descriptor."""
+        fd = os.open(filepath, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            flags = (
-                os.O_RDONLY
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0)
-            )
-            fd = os.open(filepath, flags)
-            metadata = os.fstat(fd)
-            if not stat.S_ISREG(metadata.st_mode):
-                raise OSError(f"protected path is not a regular file: {filepath}")
-
-            if limit is not None:
-                remaining = limit
-                while remaining > 0:
-                    chunk = os.read(fd, min(chunk_size, remaining))
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("protected path is not a regular file")
+            if prefix is not None and info.st_nlink != 1:
+                raise ValueError("audit ledger must be a single-link file")
+            # Freeze the upper bound so concurrent appends wait for the next pass.
+            size = info.st_size
+            digest = hashlib.sha256()
+            read = 0
+            boundary = size if prefix is None else min(prefix, size)
+            for end in (boundary, size):
+                while read < end:
+                    chunk = os.read(fd, min(1024 * 1024, end - read))
                     if not chunk:
-                        break
+                        raise ValueError("protected file truncated during read")
                     digest.update(chunk)
-                    remaining -= len(chunk)
-            else:
-                while True:
-                    chunk = os.read(fd, chunk_size)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-            return digest.hexdigest()
-        except Exception as e:
-            logger.error("Error computing SHA-256 for %s: %s", filepath, e)
-            return ""
+                    read += len(chunk)
+                if end == boundary:
+                    historical = digest.hexdigest()
+            return historical, digest.hexdigest(), size
         finally:
-            if fd is not None:
-                os.close(fd)
+            os.close(fd)
 
-
-    def _compute_sqlite_prefix_hash(self, db_path: str, row_count: int) -> str:
-        """Hash a logical prefix of the SQLite ledger with unambiguous fields."""
-        import sqlite3
-
-        if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count < 0:
-            logger.error("Invalid SQLite baseline row count %r for %s", row_count, db_path)
-            return ""
-
+    @staticmethod
+    def _sqlite_hashes(db_path: str, prefix: int = 0) -> tuple[str, str, int]:
+        """One read-only SQLite snapshot for both the old prefix and new rows."""
+        if not stat.S_ISREG(os.lstat(db_path).st_mode):
+            raise ValueError("event database is not a regular file")
+        uri = Path(db_path).absolute().as_uri() + "?mode=ro"
         digest = hashlib.sha256()
-        conn = None
-        try:
-            # The detector only observes the ledger; it must not create or mutate
-            # the database as a side effect of checking integrity.
-            uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-            cursor = conn.cursor()
-            cursor.execute(
-                """
+        historical = digest.hexdigest()
+        count = 0
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+            rows = conn.execute("""
                 SELECT event_id, timestamp, type, source, actor, payload_hash, disposition, session_id
-                FROM security_events
-                ORDER BY rowid ASC
-                LIMIT ?
-                """,
-                (row_count,),
-            )
-            for row in cursor:
+                FROM security_events ORDER BY rowid ASC
+            """)
+            for count, row in enumerate(rows, start=1):
                 encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 digest.update(len(encoded).to_bytes(8, "big"))
                 digest.update(encoded)
-        except Exception as e:
-            logger.error(f"Error computing SQLite content hash for {db_path}: {e}")
-            return ""
-        finally:
-            try:
-                if conn:
-                    conn.close()
-            except Exception:
-                pass
-        return digest.hexdigest()
-
-    def _get_sqlite_row_count(self, db_path: str) -> int:
-        """Return row count, or -1 if the ledger cannot be read."""
-        import sqlite3
-
-        conn = None
-        try:
-            uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM security_events")
-            row = cursor.fetchone()
-            return row[0] if row and isinstance(row[0], int) and not isinstance(row[0], bool) else -1
-        except Exception as e:
-            logger.error(f"Error counting rows in {db_path}: {e}")
-            return -1
-        finally:
-            try:
-                if conn:
-                    conn.close()
-            except Exception:
-                pass
+                if count == prefix:
+                    historical = digest.hexdigest()
+        full = digest.hexdigest()
+        return (full if count < prefix else historical), full, count
 
     def start(self):
         """Establish trusted baselines; do not start monitoring after a mismatch."""
@@ -296,17 +266,13 @@ class TamperDetector:
                 "create the baseline with scripts/kaia-baseline.sh, then start the Policy Gate."
             )
 
-        for filepath in self.immutable_files:
-            # The installer deliberately removes /opt/kaia/.env. In production,
-            # the actual signing secret comes from /etc/kaia/secret.env.
-            if filepath.endswith(".env") and not os.path.exists(filepath):
-                continue
-            if not os.path.exists(filepath):
-                if os.path.abspath(filepath) in trusted:
-                    self._trigger_tamper_alert(
-                        filepath, "Trusted protected file is missing at startup", "missing"
-                    )
-                raise RuntimeError(f"FATAL: Critical system file missing: {filepath}")
+        # Only the workspace .env is optional. The installer removes it and
+        # provides /etc/kaia/secret.env instead. Freeze the set before hashing.
+        optional_env = os.path.join(os.path.abspath(config.WORKSPACE_DIR), ".env")
+        protected = [
+            path for path in self.immutable_files
+            if os.path.abspath(path) != optional_env or optional_env in trusted or os.path.lexists(path)
+        ]
 
         if not getattr(config, "TAMPER_ENFORCE", True):
             logger.critical(
@@ -325,9 +291,7 @@ class TamperDetector:
                 baseline_path,
             )
         else:
-            current_paths = {
-                os.path.abspath(path) for path in self.immutable_files if os.path.exists(path)
-            }
+            current_paths = {os.path.abspath(path) for path in protected}
             missing_hashes = sorted(current_paths - set(trusted))
             stale_hashes = sorted(set(trusted) - current_paths)
             if missing_hashes or stale_hashes:
@@ -344,12 +308,15 @@ class TamperDetector:
                 raise RuntimeError(message)
 
         mismatches = []
-        for filepath in self.immutable_files:
-            if not os.path.exists(filepath):
-                continue
-            current_hash = self._compute_sha256(filepath)
-            if not current_hash:
-                raise RuntimeError(f"Cannot hash protected file; refusing to start: {filepath}")
+        for filepath in protected:
+            try:
+                _, current_hash, _ = self._file_hashes(filepath)
+            except FileNotFoundError as exc:
+                if os.path.abspath(filepath) in trusted:
+                    self._trigger_tamper_alert(filepath, "Trusted protected file missing", "missing")
+                raise RuntimeError(f"Critical system file missing: {filepath}") from exc
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"Cannot hash protected file; refusing to start: {filepath}") from exc
             expected = trusted.get(os.path.abspath(filepath))
             if expected and expected != current_hash:
                 self._trigger_tamper_alert(
@@ -372,25 +339,17 @@ class TamperDetector:
         for filepath in self.append_only_files:
             try:
                 os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-                fd = os.open(filepath, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o640)
-                os.close(fd)
-                size = os.path.getsize(filepath)
-                digest = self._compute_sha256(filepath, limit=size)
-                if not digest:
-                    raise RuntimeError("empty or unreadable prefix hash")
+                with open_audit_ledger(filepath):
+                    _, digest, size = self._file_hashes(filepath, 0)
                 self._baselines[filepath] = (digest, size)
             except Exception as e:
                 raise RuntimeError(f"Cannot baseline append-only ledger {filepath}: {e}") from e
 
         for filepath in self.sqlite_append_only_files:
-            if not os.path.exists(filepath):
-                continue
-            row_count = self._get_sqlite_row_count(filepath)
-            if row_count < 0:
-                raise RuntimeError(f"Cannot read SQLite audit ledger; refusing to start: {filepath}")
-            digest = self._compute_sqlite_prefix_hash(filepath, row_count)
-            if not digest:
-                raise RuntimeError(f"Cannot hash SQLite audit ledger; refusing to start: {filepath}")
+            try:
+                _, digest, row_count = self._sqlite_hashes(filepath)
+            except Exception as exc:
+                raise RuntimeError(f"Cannot baseline SQLite ledger {filepath}: {exc}") from exc
             self._baselines[filepath] = (digest, ("sqlite", row_count))
 
         self._start_privilege_watch()
@@ -406,6 +365,7 @@ class TamperDetector:
             state, detail = "degraded", f"no trusted baseline (development bootstrap): {watched} files"
         else:
             state, detail = "active", f"{watched} files against the trusted baseline"
+        self._normal_health = state, detail
         control_health.report("tamper_detection", state, detail,
                               heartbeat_interval=TAMPER_CHECK_INTERVAL)
         if self.privilege_watch is not None:
@@ -457,33 +417,66 @@ class TamperDetector:
                 continue
             control_health.heartbeat("tamper_detection")
 
+    def _measure(self, filepath, file_type):
+        """Return the historical digest and a candidate baseline from the same read."""
+        if file_type == "immutable":
+            _, digest, _ = self._file_hashes(filepath)
+            return digest, (digest, file_type)
+        if isinstance(file_type, tuple):
+            old, digest, count = self._sqlite_hashes(filepath, file_type[1])
+            return old, (digest, ("sqlite", count))
+        old, digest, size = self._file_hashes(filepath, file_type)
+        return old, (digest, size)
+
+    def _check_path(self, filepath, baseline_hash, file_type):
+        for attempt in range(2):
+            try:
+                historical, candidate = self._measure(filepath, file_type)
+                break
+            except FileNotFoundError:
+                self._unreadable.pop(filepath, None)
+                self._trigger_tamper_alert(filepath, "File deleted / missing", "missing")
+                return
+            except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+                if not _is_transient_read_error(exc):
+                    self._unreadable.pop(filepath, None)
+                    self._trigger_tamper_alert(filepath, f"Integrity check failed: {exc}", "invalid")
+                    return
+                if attempt == 0:
+                    continue
+                failures = self._unreadable.get(filepath, 0) + 1
+                self._unreadable[filepath] = failures
+                logger.error("Cannot verify %s (pass %d): %s", filepath, failures, exc)
+                if failures == 1:
+                    log_security_event(event_type="tamper_unverifiable", source="tamper_detector",
+                                       actor=filepath, payload_hash="", disposition="unknown",
+                                       session_id="system_protection")
+                if failures >= UNVERIFIABLE_PASSES:
+                    self._trigger_tamper_alert(filepath, "Persistent read failure", "unverifiable")
+                return
+
+        self._unreadable.pop(filepath, None)
+        if historical != baseline_hash:
+            reason = "Baseline hash mismatch" if file_type == "immutable" else "Historical prefix altered or truncated"
+            self._trigger_tamper_alert(filepath, reason, historical)
+            return
+        # Only a matching prefix may be extended. Keep the previous known-good
+        # state throughout a mismatch, even if additional rows arrive.
+        self._baselines[filepath] = candidate
+        if self._fired.pop(filepath, None) is not None:
+            logger.warning("Tamper state cleared, detector re-armed for %s", filepath)
+
     def check_integrity(self):
         for filepath, (baseline_hash, file_type) in list(self._baselines.items()):
-            if not os.path.exists(filepath):
-                self._trigger_tamper_alert(filepath, "File deleted / missing", "missing")
-                continue
+            self._check_path(filepath, baseline_hash, file_type)
 
-            if file_type == "immutable":
-                current_hash = self._compute_sha256(filepath)
-                reason = "Baseline hash mismatch"
-            elif isinstance(file_type, tuple) and len(file_type) == 2 and file_type[0] == "sqlite":
-                current_hash = self._compute_sqlite_prefix_hash(filepath, file_type[1])
-                reason = "SQLite historical row content mismatch (rows altered or deleted)"
-            else:
-                # Append-only: read up to the original size
-                current_hash = self._compute_sha256(filepath, limit=file_type)
-                reason = "Historical prefix hash mismatch (file altered or truncated)"
-
-            if current_hash != baseline_hash:
-                self._trigger_tamper_alert(filepath, reason, current_hash)
-            elif filepath in self._fired:
-                # Back to baseline: re-arm so a later, distinct modification
-                # alerts again instead of being swallowed by the latch.
-                self._fired.pop(filepath, None)
-                logger.warning(
-                    f"Tamper state cleared, file matches baseline again: {filepath}. "
-                    "Detector re-armed for this path."
-                )
+        if self._fired:
+            state, detail = "failed", "integrity mismatch: " + ", ".join(self._fired)
+        elif self._unreadable:
+            state, detail = "degraded", "cannot verify: " + ", ".join(self._unreadable)
+        else:
+            state, detail = self._normal_health
+        control_health.report("tamper_detection", state, detail)
 
         if self.privilege_watch is not None:
             try:
@@ -515,7 +508,7 @@ class TamperDetector:
                 event_type="tamper_detected",
                 source="tamper_detector",
                 actor=filepath,
-                payload_hash=self._compute_sha256(filepath)[:32] if os.path.exists(filepath) else "deleted",
+                payload_hash=observed_state[:32],
                 disposition="blocked",
                 session_id="system_protection"
             )

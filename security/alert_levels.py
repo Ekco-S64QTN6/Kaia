@@ -21,8 +21,10 @@ RANK = {name: i for i, name in enumerate(LEVELS)}
 
 EVENT_LEVELS: Dict[str, Tuple[str, str]] = {
     # Integrity and containment.
-    "tamper_detected": ("critical", "a protected file differs from the trusted baseline"),
-    "emergency_lockdown_triggered": ("critical", "the network was cut off"),
+    "tamper_detected": ("critical", "a protected file differs from the trusted baseline or repeatedly failed verification"),
+    "tamper_unverifiable": ("high", "a read error prevented an integrity check after a retry"),
+    "emergency_lockdown_triggered": ("critical", "emergency network lockdown was triggered"),
+    "emergency_lockdown_failed": ("critical", "emergency network lockdown could not be confirmed"),
     # Decoys: nothing legitimate touches them.
     "honeypot_canary_read": ("critical", "a canary flag file was read"),
     "honeypot_file_access": ("critical", "a decoy file was opened"),

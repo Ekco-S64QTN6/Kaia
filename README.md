@@ -55,10 +55,10 @@ host verification: **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
 ## Quick start
 
-Arch Linux, PostgreSQL, Bubblewrap and [Ollama](https://ollama.com).
+Arch Linux, PostgreSQL, Bubblewrap, nftables and [Ollama](https://ollama.com).
 
 ```bash
-sudo pacman -S python python-pip postgresql bubblewrap
+sudo pacman -S python python-pip postgresql bubblewrap nftables
 sudo systemctl enable --now postgresql
 sudo -u postgres createuser --pwprompt kaiauser && sudo -u postgres createdb -O kaiauser kaiadb
 
@@ -75,8 +75,15 @@ export KAIA_CAPABILITY_TOKEN_SECRET="…"   # exactly 64 hex characters: openssl
 The installer rejects a missing key, a malformed one, and the historically leaked one. Then:
 
 ```bash
-./scripts/activate_kaia_env.sh     # start Ollama and Postgres, launch the CLI session
+./scripts/activate_kaia_env.sh     # check services and open the terminal dashboard
+.venv/bin/python main.py          # conversational CLI with Ollama running
 ```
+
+The CLI uses `gemma3:12b` and `nomic-embed-text:latest` by default. If PostgreSQL
+is unavailable, chat continues without saved history or memory. For a memory search,
+the model can propose filters over the current Linux user's facts, preferences or
+history. Kaia builds the read-only query locally. It supports counts and lists of
+up to 50 rows with 500 characters per text field. Model-generated SQL is rejected.
 
 Country annotations on blocked IPs need a free MaxMind key: `MAXMIND_LICENSE_KEY=… ./scripts/update_geoip.sh`.
 
@@ -91,6 +98,10 @@ Dashboards, two separate programs:
 In the terminal dashboard, type `help` and press Enter. Use Page Up and Page Down to
 review output. F2 clears the log view, F3 pauses or resumes it, F4 cycles filters and
 F5 redraws the screen. Press Q at an empty prompt to quit.
+
+Both dashboards accept `block <ip>` and `unblock <ip>`. Add the exact protocol and
+port to manage a narrower rule, for example `unblock 203.0.113.42 tcp/443`.
+Omitting the scope removes only the IP-wide rule. Use `list recent blocks` to check.
 
 **Deploying for real** — a root-owned copy under `/opt/kaia`, state under `/var/lib/kaia`, a trusted
 baseline, the systemd units — is in [Operations](docs/OPERATIONS.md), with the acceptance tests in
@@ -114,8 +125,9 @@ python -m pip install -r requirements-test.txt
 bash scripts/run_ci_tests.sh
 ```
 
-The same deterministic suite runs in GitHub Actions. It does not replace target-host checks of
-BCC/eBPF, fanotify, live nftables, systemd or privileged recovery.
+GitHub Actions uses the same test list. Where supported, the nftables lifecycle test
+uses disposable network namespaces. BCC/eBPF, fanotify, the installed firewall manager,
+systemd and privileged recovery still need target-host checks.
 
 ## Documentation
 

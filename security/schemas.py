@@ -1,7 +1,8 @@
 from datetime import datetime, UTC
-import ipaddress
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from security.firewall_state import parse_rule_address, validate_rule_scope
 
 class CapabilityToken(BaseModel):
     capability: str
@@ -19,8 +20,7 @@ class DiagnosticsRequest(BaseModel):
     capability_token: Optional[str] = None
     session_id: str
 
-class MitigationRequest(BaseModel):
-    action: Literal["block_ip"] = "block_ip"
+class _FirewallRequest(BaseModel):
     target_ip: str  # Store as string for easy cleaning/validation
     protocol: Literal["tcp", "udp", "all"] = "all"
     port: Optional[int] = Field(default=None, strict=True, ge=1, le=65535)
@@ -31,46 +31,23 @@ class MitigationRequest(BaseModel):
     @field_validator("target_ip")
     @classmethod
     def validate_target_ip(cls, value: str) -> str:
-        try:
-            ipaddress.ip_address(value)
-        except ValueError as exc:
-            raise ValueError("target_ip must be a valid IPv4 or IPv6 address") from exc
-        return value
+        parse_rule_address(value)
+        return value  # Token scope is checked against the original literal.
 
     @model_validator(mode="after")
     def validate_protocol_port(self):
-        if self.protocol == "all" and self.port is not None:
-            raise ValueError("port may only be specified with tcp or udp")
-        if self.protocol in ("tcp", "udp") and self.port is None:
-            raise ValueError("a port is required when protocol is tcp or udp")
+        validate_rule_scope(self.protocol, self.port)
         return self
 
-class UnblockRequest(BaseModel):
+
+class MitigationRequest(_FirewallRequest):
+    action: Literal["block_ip"] = "block_ip"
+
+
+class UnblockRequest(_FirewallRequest):
     """Request to remove an exact Kaia-managed firewall rule."""
     action: Literal["unblock_ip"] = "unblock_ip"
-    target_ip: str
-    protocol: Literal["tcp", "udp", "all"] = "all"
-    port: Optional[int] = Field(default=None, strict=True, ge=1, le=65535)
-    justification: str
-    capability_token: str
-    session_id: str
 
-    @field_validator("target_ip")
-    @classmethod
-    def validate_target_ip(cls, value: str) -> str:
-        try:
-            ipaddress.ip_address(value)
-        except ValueError as exc:
-            raise ValueError("target_ip must be a valid IPv4 or IPv6 address") from exc
-        return value
-
-    @model_validator(mode="after")
-    def validate_protocol_port(self):
-        if self.protocol == "all" and self.port is not None:
-            raise ValueError("port may only be specified with tcp or udp")
-        if self.protocol in ("tcp", "udp") and self.port is None:
-            raise ValueError("a port is required when protocol is tcp or udp")
-        return self
 
 class ServiceControlRequest(BaseModel):
     action: Literal["restart_service"] = "restart_service"

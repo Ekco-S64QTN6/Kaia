@@ -35,9 +35,11 @@ def test_read_only_diagnostics_options_are_forwarded(monkeypatch):
     assert stdout == "ok"
     assert calls == [["/usr/bin/ss", "-tuln"]]
 
-    ok, _, _ = HostExecutor.execute_diagnostics("ip_route", ["-4", "show"])
-    assert ok is True
-    assert calls[-1] == ["/usr/bin/ip", "route", "-4", "show"]
+    for family in ("-4", "-6"):
+        for verb in ([], ["show"], ["list"]):
+            ok, _, _ = HostExecutor.execute_diagnostics("ip_route", [family, *verb])
+            assert ok is True
+            assert calls[-1] == ["/usr/bin/ip", family, "route", *verb]
 
 
 def test_diagnostics_reject_non_string_arguments(monkeypatch):

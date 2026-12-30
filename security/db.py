@@ -1,5 +1,8 @@
 import hashlib
+import os
 import sqlite3
+import stat
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import uuid
 import logging
@@ -7,6 +10,25 @@ import threading
 import config
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def open_audit_ledger(path):
+    """Open one append descriptor for preflight, startup or a record write.
+
+    Read access lets the writer detect an incomplete final line. O_NONBLOCK
+    prevents a FIFO at this path from hanging the gate before the type check.
+    """
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = os.open(path, flags, 0o640)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("audit ledger must be a single-link regular file")
+        yield fd, info.st_size
+    finally:
+        os.close(fd)
+
 
 def initialize_db():
     """Initializes the append-only security events database."""

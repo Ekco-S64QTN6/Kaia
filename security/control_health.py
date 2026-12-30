@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import stat
 import threading
@@ -240,7 +241,11 @@ def read_snapshot(path: str) -> dict:
 def _num(value) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
 
 
 def evaluate(snapshot: Optional[dict], now: float, error: str = "",
@@ -257,10 +262,15 @@ def evaluate(snapshot: Optional[dict], now: float, error: str = "",
         return {"overall": "failed", "fresh": False, "age": None,
                 "problem": error or "no control health published", "controls": []}
 
+    entries = snapshot.get("controls")
+    if not isinstance(entries, dict) or not entries or len(entries) > MAX_CONTROLS:
+        return evaluate(None, now, "control health has an invalid number of controls")
+    if snapshot.get("schema", SCHEMA) != SCHEMA:
+        return evaluate(None, now, "unsupported control health schema")
     written = _num(snapshot.get("written_at"))
     age = None if written is None else now - written
     controls = []
-    for name, entry in sorted(snapshot.get("controls", {}).items())[:MAX_CONTROLS]:
+    for name, entry in sorted(entries.items()):
         if not isinstance(entry, dict):
             continue
         state = entry.get("state")
@@ -269,12 +279,14 @@ def evaluate(snapshot: Optional[dict], now: float, error: str = "",
         interval = _num(entry.get("heartbeat_interval"))
         beat = _num(entry.get("last_heartbeat"))
         detail = str(entry.get("detail") or "")[:MAX_DETAIL_CHARS]
-        if state in ("active", "degraded") and interval and interval > 0 and written is not None:
-            silent = written - (beat if beat is not None else written)
-            if silent > stale_after(interval):
+        if state in ("active", "degraded") and entry.get("heartbeat_interval") is not None:
+            if (interval is None or interval <= 0 or beat is None or written is None
+                    or beat > written + 5 or not math.isfinite(written - beat)):
+                state, detail = "failed", "invalid or missing heartbeat information"
+            elif (silent := written - beat) > stale_after(interval):
                 state = "stale"
                 detail = f"no heartbeat for {int(silent)} s (expected every {interval:g} s)"
-                detail += f"; last report: {entry.get('detail') or ''}"[:MAX_DETAIL_CHARS]
+                detail = (detail + f"; last report: {entry.get('detail') or ''}")[:MAX_DETAIL_CHARS]
         controls.append({
             "name": str(name)[:64],
             "state": state,
@@ -290,6 +302,9 @@ def evaluate(snapshot: Optional[dict], now: float, error: str = "",
         problem = f"control health is {int(age)} s old: the Policy Gate is down or hung"
     elif age < -5.0:
         problem = "control health timestamp is in the future"
+    elif len(controls) != len(entries):
+        problem = "control health contains malformed entries"
+        fresh = False
 
     worst = max((SEVERITY[c["state"]] for c in controls), default=0)
     overall = {0: "active", 1: "degraded", 2: "failed"}[worst]

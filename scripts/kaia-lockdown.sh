@@ -192,7 +192,7 @@ if ! nft -f "$LOCKDOWN_RULES"; then
 fi
 
 for chain in input forward output; do
-    if ! nft list chain inet kaia_lockdown "$chain" 2>/dev/null | grep -q 'policy drop'; then
+    if ! nft list chain inet kaia_lockdown "$chain" 2>/dev/null | grep 'policy drop' >/dev/null; then
         logger -t kaia-lockdown "ERROR: lockdown verification failed for chain $chain"
         echo -e "${COLOR_RED}ERROR: lockdown verification failed for chain $chain.${COLOR_RESET}" >&2
         exit 1

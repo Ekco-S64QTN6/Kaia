@@ -215,7 +215,6 @@ class TestSentinelPosture:
 
     @staticmethod
     def _snap(rejected=0, alerts=0, logs=(), gate=True):
-        from kaia_dashboard import KaiamonSnapshot
         return KaiamonSnapshot(
             logs=tuple(logs),
             system_security={"tokens_rejected": rejected, "gate_running": gate, "lockdown_active": False},
@@ -401,3 +400,25 @@ async def test_csp_allows_only_supported_loopback_websocket_hosts():
         assert "http://127.0.0.1:*" not in csp
     finally:
         await client.close()
+
+
+def test_sampler_detects_a_reused_pid_after_exit(monkeypatch):
+    from types import SimpleNamespace
+    import core.web_bridge as wb
+    samples = iter([[SimpleNamespace(info={"pid": 1})], [],
+                    [SimpleNamespace(info={"pid": 1, "name": "new"})]])
+    monkeypatch.setattr(wb.psutil, "process_iter", lambda fields: next(samples))
+    sampler = wb.ProcessSyscallSampler()
+    assert sampler.sample() == []
+    assert sampler.sample()[-1]["comm"] == "new"
+
+
+def test_listening_socket_classification_uses_exact_addresses(monkeypatch):
+    from types import SimpleNamespace
+    import core.web_bridge as wb
+    ips = ["127.0.0.1", "::1", "::ffff:127.0.0.1", "::1234", "0.0.0.0", "::"]
+    sockets = [SimpleNamespace(laddr=SimpleNamespace(ip=ip, port=53), pid=None,
+                               type=wb.socket.SOCK_STREAM, status=wb.psutil.CONN_LISTEN) for ip in ips]
+    monkeypatch.setattr(wb.psutil, "net_connections", lambda kind: sockets)
+    rows = wb.HostIntrospector().listening_sockets()
+    assert {row["ip"] for row in rows if row["exposed"]} == {"::1234", "0.0.0.0", "::"}

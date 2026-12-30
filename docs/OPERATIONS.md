@@ -7,9 +7,8 @@ Running, deploying and recovering Kaia on a host. What remains to verify on the 
 **Stop the Policy Gate before editing the tree the service runs from.** A separate
 source checkout can be edited and tested while the deployed copy runs.
 
-`security/tamper_detection.py` hashes the core files at startup and re-checks them
-every 30 seconds. Modifying any of them while the daemon is running is — correctly —
-indistinguishable from an intruder patching the security layer, and triggers
+`security/tamper_detection.py` hashes the protected files at startup and re-checks
+them every 30 seconds. Changing a file marked **Lockdown** below can trigger
 `kaia-lockdown.service`, which flushes nftables and drops **all** traffic on the host.
 
 ```bash
@@ -29,16 +28,21 @@ Modifying any of these trips the detector:
 
 | File | Consequence |
 |---|---|
-| `.env` | **Lockdown** — holds `KAIA_CAPABILITY_TOKEN_SECRET` |
+| Workspace `.env` when present, installed `/etc/kaia/secret.env` | **Lockdown** |
 | `core/config.py` | **Lockdown** |
 | **every** `security/*.py` | **Lockdown** — discovered by glob, so new modules are covered automatically |
-| `scripts/kaia-lockdown.sh` | **Lockdown** |
-| `/etc/systemd/system/kaia-policy-gate.service` | **Lockdown** |
-| `kaia_dashboard.py`, `main.py`, `core/{kaia_cli,utils,web_bridge,gate_client,operator_commands}.py` | Critical alert + audit event, no lockdown |
+| `scripts/kaia-{lockdown,unlock,baseline,rotate-ledger}.sh`, `scripts/install_services.sh` | **Lockdown** |
+| Installed `kaia-{policy-gate,lockdown,restore-blocks}.service` | **Lockdown** |
+| `kaia_dashboard.py`, `main.py`, `core/{kaia_cli,utils,web_bridge,gate_client,operator_commands,database_utils}.py` | Critical alert + audit event, no lockdown |
 | `scripts/kaia_restore_blocks.py`, `scripts/kaia_reset_history.py` | Critical alert + audit event, no lockdown |
+| `scripts/install_{canaries,decoys}.py`, `scripts/kaia-deploy-verify.sh` | Critical alert + audit event, no lockdown |
+| Health, package verification and vulnerability check scripts, installed services and timers | Critical alert + audit event, no lockdown |
 
-The detector watches **itself**, `security/db.py`, and `kaia-lockdown.sh` deliberately:
-without that, the cheapest bypass in the system is to neutralise the watchdog first.
+At runtime, a missing file, unexpected file type or hash mismatch triggers the listed
+response immediately. For temporary resource, I/O or SQLite lock errors the detector
+retries once, then reports `tamper_unverifiable` and degraded health. Three consecutive
+failed passes for the same path trigger the listed response. A successful check resets
+the counter. Monitor-only mode and the lockdown rate limit still apply.
 
 ## Privilege watch (alert only)
 
@@ -233,6 +237,10 @@ The terminal dashboard asks for confirmation before issuing a lockdown token.
 The conversational CLI asks before signing an intent and uses the helper's default
 3,600-second lifetime.
 
+The gate only allows a restart when systemd reports a loaded unit that is
+`inactive/dead` or `failed/failed`. A failed probe, a missing unit or a transition
+in progress cannot authorize a restart.
+
 All three clients use `core/gate_client.py`. They can try the private fallback socket
 if the primary connection fails. Once transmission begins, a timeout or unreadable
 reply leaves the outcome unknown. Check the ledger and the current host state before
@@ -361,20 +369,31 @@ a daemon rotating its own log would be indistinguishable from an intruder trunca
 
 ```bash
 sudo systemctl stop kaia-policy-gate
-sudo ./scripts/kaia-rotate-ledger.sh     # archives + gzips, keeps 6
-sudo ./scripts/kaia-baseline.sh          # ledger hash changed
+sudo /opt/kaia/scripts/kaia-rotate-ledger.sh
 sudo systemctl start kaia-policy-gate
 ```
 
-If the ledger cannot be appended to (disk full, wrong ownership, a symlink or directory
-at its path), the gate refuses every host change and records `audit_ledger_unavailable`;
-emergency lockdown and read-only diagnostics keep working. Control health shows
-`audit_ledger: failed` with the reason. Fix the file, and changes are accepted again on the
-next request.
+Rotation archives the old ledger and keeps six archives by default. The replacement
+starts with one compact approval per active rule, preserving the address, protocol,
+port and original timestamp when available. The same parsing rules apply as at boot.
+Review warnings about skipped records. More than 10,000 active rules abort rotation
+before the original moves. The boot replay limit remains separate.
 
-The dashboards do not query the gate for the firewall state: the gate publishes the
-ruleset to `$STATE_DIR/firewall_state.json` every 10 s and they read it. Every request the
-gate does receive is audited; nothing is summarised or dropped.
+Rotation alone leaves the trusted code baseline unchanged. On startup the gate
+records the current ledger bytes and SQLite event rows in memory. Each successful
+integrity check verifies the previous prefix before extending protection to new data.
+An edit or deletion of observed history raises a critical alert. This check cannot
+detect changes made while the gate was stopped or before it first saw a record.
+
+Before a host change the gate checks that it can open a single-link regular ledger.
+Failure causes a denial and an `audit_ledger_unavailable` event. Emergency lockdown
+and read-only diagnostics remain available. A later write can still fail, for example
+when the disk fills. **The action may already have taken effect.** Check the host
+state, journal and ledger before retrying. A successful append restores audit health.
+
+The dashboards read `$STATE_DIR/firewall_state.json`, published every 10 seconds.
+For an approved firewall request that exceeds the 16 KiB replay limit, the gate
+records its exact rule and a digest of the redacted record in a compact entry.
 
 ## Starting history fresh
 
@@ -408,7 +427,9 @@ and logged; the ledger remains append-only and its total growth needs separate m
 This behavior is covered by ledger tests, but boot-time replay and the live nftables
 path still need verification on the target host.
 
-Use `unblock <ip>` through the dashboard for a normal removal. Do not manually
+Use `unblock <ip>` for an IP-wide rule. To lift a scoped rule, match the exact
+scope in `list recent blocks`, for example `unblock 203.0.113.42 udp/53`.
+TCP, UDP and IP-wide rules for the same address are independent. Do not manually
 delete the table during a replay test and then assume the ledger agrees: without an
 approved unblock event, boot replay is expected to restore an active ledger block.
 
@@ -456,8 +477,9 @@ daemon was stopped simply *becomes* the new baseline — and anyone who can writ
 file can also restart a service, so that was a complete bypass.
 
 ```bash
-sudo ./scripts/kaia-baseline.sh          # record the state you trust
-sudo systemctl restart kaia-policy-gate  # adopt it
+sudo systemctl stop kaia-policy-gate
+sudo /opt/kaia/scripts/kaia-baseline.sh  # record the reviewed deployment
+sudo systemctl start kaia-policy-gate
 ```
 
 Run it **only from a state you have reviewed.** Baselining a compromise makes the

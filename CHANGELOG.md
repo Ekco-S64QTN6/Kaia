@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+### Project review, 2026-12-29
+
+- **Firewall blocks could fail before creating a rule.** Local nftables 1.1.7
+  rejects `-exist`. The executor now uses native `nft add`, checks the exact rule
+  before appending and shares the matching logic with removal. Both dashboards
+  accept scopes such as `unblock 203.0.113.42 tcp/443`. IPv4 and IPv6 route
+  diagnostics now pass the family flag before `route`.
+- **Replay could disagree with the live firewall.** The gate serializes firewall
+  changes through the audit write. It separates interrupted rows, compacts oversized
+  approvals and rejects unsafe ledger paths. Rotation carries the active rules into
+  the new ledger without tokens. A write failure after execution still requires
+  checking the live state before retrying.
+- **Integrity checks stopped at the original history length.** Each successful
+  check now protects the new ledger bytes and SQLite events for the rest of the
+  gate session. The watchlist adds installer helpers, timer scripts, deployment
+  verification and the database module. Transient reads get one retry and an
+  alert before escalation on the third consecutive failed pass. Deletion and
+  mismatches still trigger the normal response immediately.
+- **Failures could look like success.** Failed lockdowns now produce a distinct
+  critical event. Inconclusive service probes and transitions cannot authorize a
+  restart. Invalid control snapshots and missing heartbeats report failure.
+  Dashboard telemetry distinguishes stale results and tracks departed processes.
+- **The CLI passed a masked password to PostgreSQL and let model output supply SQL.**
+  Kaia now passes the connection URL object and compiles bounded lists and counts
+  locally for the invoking Linux user. Existing rows are unchanged. Sessions
+  previously stored under an environment alias or `default_user` stay under that
+  identifier. Database failure leaves local chat available. Creative requests,
+  persona display, empty document folders, failed index rebuilds and Ollama
+  recovery have regression coverage.
+
+**Local verification** ran `bash scripts/run_ci_tests.sh` on Python 3.14 and 3.12.
+All 847 passed on 3.14. On 3.12, 846 passed and the BCC compile test skipped.
+Plain `pytest`, targeted Ruff checks, Python compilation, Bash syntax and ShellCheck
+at warning level passed. The firewall lifecycle test used three empty network
+namespaces with real nftables. A temporary PostgreSQL 18.7 instance verified
+separate users' memory queries. In disposable filesystems, the rotation script
+passed archive and retention checks with a simulated service state, and the
+monitor verified 58 baselined files plus the ledger and event database with
+enforcement disabled. No installed services or host firewall were changed.
+
+**Before deployment**, obtain independent security review and follow
+[Operations](docs/OPERATIONS.md#before-editing-kaias-own-source) to install with
+the gate stopped and record a fresh trusted baseline. Automatic blocks that failed
+on the old command may now take effect and persist. The installed systemd, UFW,
+reboot and recovery paths still need [host verification](docs/DEPLOYMENT_CHECKLIST.md).
+
 ### Code review, 2026-12-23
 
 - The terminal dashboard and HUD share command handling. The terminal accepts complete

@@ -2,38 +2,21 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
-import platform
-import subprocess
 import sys
 import shutil
 import time
-from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union, Callable
+from typing import TYPE_CHECKING, Callable, Dict, Optional
 import re
 
 # Add core directory to sys.path so we can import config, utils, database_utils, and kaia_cli
 sys.path.insert(0, str(Path(__file__).resolve().parent / "core"))
 
-import chromadb
 import requests
-from contextlib import redirect_stdout, contextmanager
-from llama_index.core import (
-    VectorStoreIndex,
-    Settings,
-    StorageContext,
-    load_index_from_storage,
-    SQLDatabase,
-    SimpleDirectoryReader,
-)
-from llama_index.core.chat_engine.simple import SimpleChatEngine
-from llama_index.core.query_engine import NLSQLTableQueryEngine
-from llama_index.core.memory import ChatMemoryBuffer
-from llama_index.llms.ollama import Ollama
-from llama_index.embeddings.ollama import OllamaEmbedding
-from llama_index.vector_stores.chroma import ChromaVectorStore
-from llama_index.vector_stores.postgres import PGVectorStore
-from sqlalchemy import make_url
+from contextlib import contextmanager
+
+if TYPE_CHECKING:
+    from llama_index.vector_stores.chroma import ChromaVectorStore
 
 import config
 import database_utils
@@ -41,22 +24,20 @@ import utils
 from kaia_cli import KaiaCLI, submit_approved_intent, validate_command_intent
 
 
-# --- Basic Setup ---
-# Configure logging with rotation
-log_file = config.LOG_FILE_PATH
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        RotatingFileHandler(log_file, maxBytes=5*1024*1024, backupCount=3),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
-
-# Silence noisy loggers
-for noisy in ["httpx", "httpcore", "fsspec", "urllib3", "llama_index.core.storage.kvstore", "chromadb", "llama_index"]:
-    logging.getLogger(noisy).setLevel(logging.CRITICAL)
 logger = logging.getLogger(__name__)
+
+
+def configure_logging():
+    handlers = [logging.StreamHandler(sys.stdout)]
+    try:
+        handlers.append(RotatingFileHandler(config.LOG_FILE_PATH, maxBytes=5 * 1024 * 1024, backupCount=3))
+    except OSError as exc:
+        print(f"File logging unavailable ({exc}). Using console logging.", file=sys.stderr)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                        handlers=handlers)
+    for noisy in ["httpx", "httpcore", "fsspec", "urllib3", "chromadb", "llama_index"]:
+        logging.getLogger(noisy).setLevel(logging.CRITICAL)
+
 
 @contextmanager
 def suppress_stdout():
@@ -78,7 +59,6 @@ class AppState:
         self.index = None
         self.rag_chat_engine = None
         self.pure_chat_engine = None
-        self.sql_query_engine = None
         self.current_working_directory = Path.cwd()
         self.user_id = database_utils.get_current_user()
         self.vector_store = None
@@ -87,6 +67,10 @@ class AppState:
 # --- Initialization Functions ---
 def initialize_models():
     """Initialize LLM and Embedding Models."""
+    from llama_index.core import Settings
+    from llama_index.llms.ollama import Ollama
+    from llama_index.embeddings.ollama import OllamaEmbedding
+
     print(f"{config.COLOR_BLUE}Initializing LLM and Embedding Model...{config.COLOR_RESET}")
     start_time = time.time()
     try:
@@ -125,6 +109,9 @@ def load_persona(state: AppState):
 
 def initialize_vector_db(embedding_dim: int):
     """Initialize ChromaDB, recreating if necessary for dimension consistency."""
+    import chromadb
+    from llama_index.vector_stores.chroma import ChromaVectorStore
+
     print(f"{config.COLOR_BLUE}Initializing ChromaDB...{config.COLOR_RESET}")
     try:
         chroma_client = chromadb.PersistentClient(path=config.CHROMA_DB_PATH)
@@ -156,8 +143,28 @@ def initialize_vector_db(embedding_dim: int):
         print(f"{config.COLOR_RED}Fatal: Failed to initialize ChromaDB. Exiting.{config.COLOR_RESET}")
         sys.exit(1)
 
-def build_or_load_index(vector_store: ChromaVectorStore, force_rebuild: bool = False):
+
+def _read_documents(reader_factory):
+    """An empty optional source must not discard documents from another source."""
+    documents = []
+    for directory in (config.GENERAL_KNOWLEDGE_DIR, config.PERSONAL_CONTEXT_DIR):
+        if not directory.exists():
+            continue
+        try:
+            reader = reader_factory(input_dir=str(directory), recursive=True)
+        except ValueError as exc:
+            # LlamaIndex 0.12.48 raises during construction for empty directories.
+            if str(exc) == f"No files found in {directory}.":
+                continue
+            raise
+        documents.extend(reader.load_data())
+    return documents
+
+
+def build_or_load_index(vector_store: "ChromaVectorStore", force_rebuild: bool = False):
     """Build or load the LlamaIndex from storage, checking for staleness."""
+    from llama_index.core import SimpleDirectoryReader, StorageContext, VectorStoreIndex, load_index_from_storage
+
     print(f"{config.COLOR_BLUE}Loading/Building LlamaIndex...{config.COLOR_RESET}")
     try:
         storage_context = StorageContext.from_defaults(vector_store=vector_store)
@@ -188,24 +195,16 @@ def build_or_load_index(vector_store: ChromaVectorStore, force_rebuild: bool = F
                 logger.warning(f"Could not check index freshness: {e}")
 
         if should_build:
-             print(f"{config.COLOR_BLUE}{'Rebuilding' if index_exists else 'Building'} index from documents...{config.COLOR_RESET}")
-             all_docs = []
-             for doc_dir in [config.GENERAL_KNOWLEDGE_DIR, config.PERSONAL_CONTEXT_DIR]:
-                 if doc_dir.exists():
-                     print(f"Scanning {doc_dir}...")
-                     reader = SimpleDirectoryReader(input_dir=str(doc_dir), recursive=True)
-                     all_docs.extend(reader.load_data())
-             
-             if not all_docs:
-                 print(f"{config.COLOR_YELLOW}Warning: No documents found to build index.{config.COLOR_RESET}")
-                 return None
-                 
-             with suppress_stdout():
-                # If rebuilding, we might want to clear the vector store to avoid duplicates if not handled by the store
-                # ChromaVectorStore with LlamaIndex usually handles updates but a full rebuild is safer for consistency here
+            print(f"{config.COLOR_BLUE}{'Rebuilding' if index_exists else 'Building'} index from documents...{config.COLOR_RESET}")
+            all_docs = _read_documents(SimpleDirectoryReader)
+            if not all_docs:
+                print(f"{config.COLOR_YELLOW}Warning: No documents found to build index.{config.COLOR_RESET}")
+                return None
+
+            with suppress_stdout():
                 index = VectorStoreIndex.from_documents(all_docs, storage_context=storage_context)
                 index.storage_context.persist(persist_dir=config.LLAMA_INDEX_METADATA_PATH)
-             print(f"{config.COLOR_GREEN}Index built and saved.{config.COLOR_RESET}")
+            print(f"{config.COLOR_GREEN}Index built and saved.{config.COLOR_RESET}")
         else:
             print(f"{config.COLOR_BLUE}Loading existing index...{config.COLOR_RESET}")
             with suppress_stdout():
@@ -221,26 +220,22 @@ def build_or_load_index(vector_store: ChromaVectorStore, force_rebuild: bool = F
         return None
 
 def initialize_sql_engine(state: AppState):
-    """Initialize the SQL database and query engine."""
-    if not state.sql_rag_enabled: return
-    print(f"{config.COLOR_BLUE}Initializing PostgreSQL database...{config.COLOR_RESET}")
-    try:
-        with suppress_stdout():
-            database_utils.initialize_db()
-            sql_database = SQLDatabase(database_utils.engine)
-            state.sql_query_engine = NLSQLTableQueryEngine(
-                sql_database=sql_database,
-                llm=Settings.llm,
-                tables=["facts", "interaction_history", "user_preferences"]
-            )
+    """Memory is optional. A connection failure must not take down local chat."""
+    if not state.sql_rag_enabled:
+        return
+    state.sql_rag_enabled = database_utils.initialize_db()
+    if state.sql_rag_enabled:
+        database_utils.ensure_user(state.user_id)
         print(f"{config.COLOR_GREEN}PostgreSQL initialized.{config.COLOR_RESET}")
-    except Exception as e:
-        logger.error(f"Failed to initialize PostgreSQL: {e}", exc_info=True)
-        print(f"{config.COLOR_RED}Warning: Failed to initialize PostgreSQL.{config.COLOR_RESET}")
-        state.sql_rag_enabled = False
+    else:
+        print(f"{config.COLOR_YELLOW}PostgreSQL unavailable. Memory and chat history disabled.{config.COLOR_RESET}")
+
 
 def setup_chat_engines(state: AppState):
-    """Create and configure the RAG and pure chat engines."""
+    from llama_index.core import Settings
+    from llama_index.core.chat_engine.simple import SimpleChatEngine
+    from llama_index.core.memory import ChatMemoryBuffer
+
     # Pure Chat Engine (always available)
     state.pure_chat_engine = SimpleChatEngine.from_defaults(
         llm=Settings.llm,
@@ -336,22 +331,31 @@ def handle_system_status(state: AppState, content: str) -> str:
     return response
 
 def handle_sql_query(state: AppState, content: str) -> str:
-    if not state.sql_rag_enabled or not state.sql_query_engine:
-        response = "Database query functionality is not available."
-        print(f"{config.COLOR_YELLOW}{response}{config.COLOR_RESET}")
-        return response
-
+    """Ask the local model for a memory filter. SQL construction stays on the host."""
     try:
-        print(f"\n{config.COLOR_BLUE}Kaia (Querying Database):{config.COLOR_RESET}")
-        sql_response = state.sql_query_engine.query(content)
-        response = str(sql_response)
-        print(f"{config.COLOR_GREEN}┌── Query Results ──┐{config.COLOR_RESET}")
-        print(response)
-        print(f"{config.COLOR_GREEN}└───────────────────┘{config.COLOR_RESET}")
-    except Exception as e:
-        response = f"Database Error: {e}"
-        print(f"{config.COLOR_RED}{response}{config.COLOR_RESET}")
+        result = requests.post("http://localhost:11434/api/chat", json={
+            "model": config.DEFAULT_COMMAND_MODEL,
+            "messages": [
+                {"role": "system", "content": (
+                    "Return only a JSON object for a memory search. Required source is facts, "
+                    "preferences or history. Optional fields are operation (list or count), "
+                    "contains (literal substring), since_days (integer 1 to 3650), and limit "
+                    "(integer 1 to 50). Omit unused fields. Return {} for unsupported requests."
+                )},
+                {"role": "user", "content": content},
+            ],
+            "format": "json", "stream": False,
+        }, timeout=config.TIMEOUT_SECONDS)
+        result.raise_for_status()
+        proposal = json.loads(result.json()["message"]["content"])
+        response = database_utils.query_memory(state.user_id, proposal)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        response = "Unsupported memory query. Try listing or counting facts, preferences, or history."
+    except (requests.RequestException, database_utils.SQLAlchemyError):
+        response = "Memory search unavailable. Check Ollama and PostgreSQL."
+    print(response)
     return response
+
 
 def handle_retrieve_data(state: AppState, content: str) -> str:
     result = database_utils.handle_data_retrieval(state.user_id, content)
@@ -364,7 +368,7 @@ def handle_retrieve_data(state: AppState, content: str) -> str:
         print(f"{config.COLOR_GREEN}└──────────────────────┘{config.COLOR_RESET}")
     else:
         print(response)
-    return "\n".join(result.get('data', [response]))
+    return "\n".join(result.get("data") or [response])
 
 def handle_knowledge_query(state: AppState, content: str, start_time: float) -> str:
     print(f"\n{config.COLOR_BLUE}Kaia:{config.COLOR_RESET}", end=" ", flush=True)
@@ -427,7 +431,6 @@ def handle_knowledge_query(state: AppState, content: str, start_time: float) -> 
                     f"If the provided text is too short or lacks sufficient detail for a comprehensive summary, "
                     f"please state that clearly and explain why, without inventing any details."
                 )
-            logging.info(f"Refined RAG query for summarization: {rag_query}")
         else:
             rag_query = content # Use original content if not a specific summary request
 
@@ -442,20 +445,12 @@ def handle_knowledge_query(state: AppState, content: str, start_time: float) -> 
 def handle_rebuild_index(state: AppState, content: str) -> str:
     print(f"\n{config.COLOR_BLUE}Kaia (Rebuilding Index):{config.COLOR_RESET}")
     try:
-        # Re-initialize vector store to ensure clean state if needed, or just pass existing
-        # For simplicity, we'll reuse the existing logic but force rebuild
-        # Note: We need the vector store instance. It's not stored in state explicitly in the original code,
-        # but we can re-initialize it or store it in AppState.
-        # Let's modify AppState to store vector_store.
-        
-        if not hasattr(state, 'vector_store'):
-             # Fallback if we didn't update AppState yet (which we should do next)
-             embedding_dim = initialize_models() # This might be redundant but safe
-             state.vector_store = initialize_vector_db(embedding_dim)
+        index = build_or_load_index(state.vector_store, force_rebuild=True)
+        if index is None:
+            raise RuntimeError("no replacement index was built")
+        state.index = index
+        setup_chat_engines(state)
 
-        state.index = build_or_load_index(state.vector_store, force_rebuild=True)
-        setup_chat_engines(state) # Re-setup engines with new index
-        
         response = "Knowledge base index has been successfully rebuilt."
         print(f"{config.COLOR_GREEN}{response}{config.COLOR_RESET}")
         return response
@@ -641,9 +636,11 @@ def process_user_input(state: AppState, query: str, action_handlers: Dict[str, C
         response_type = action
 
         handler = action_handlers.get(action)
+        if action in ("store_data", "retrieve_data", "sql") and not state.sql_rag_enabled:
+            print("Memory unavailable. Check PostgreSQL and restart Kaia.")
+            return
         if handler:
-            # Pass start_time only to handlers that need it
-            if action in ["knowledge_query", "chat", "text_extraction"]:
+            if action in ("knowledge_query", "chat", "text_extraction", "text_generation"):
                 response = handler(state, content, start_time)
             else:
                 response = handler(state, content)
@@ -652,26 +649,42 @@ def process_user_input(state: AppState, query: str, action_handlers: Dict[str, C
             response = handle_chat(state, query, start_time)
             response_type = "chat"
 
-        # Log the interaction
-        database_utils.log_interaction(
-            user_id=state.user_id,
-            user_query=query,
-            kaia_response=response,
-            response_type=response_type
-        )
-
     except Exception as e:
         logger.exception("Unexpected error processing input")
-        response = f"System error: {e}"
+        response_type = "system_error"
+        response = f"System error: {str(e)[:200]}"
         print(f"{config.COLOR_RED}{response}{config.COLOR_RESET}")
+
+    if state.sql_rag_enabled:
         database_utils.log_interaction(
-            user_id=state.user_id,
-            user_query=query,
-            kaia_response=f"System error: {str(e)[:200]}",
-            response_type="system_error"
+            user_id=state.user_id, user_query=query, kaia_response=response, response_type=response_type
         )
 
+
+def handle_persona(state: AppState, content: str) -> str:
+    print(state.kaia_persona_content)
+    return state.kaia_persona_content
+
+
+def action_handlers() -> Dict[str, Callable]:
+    return {
+        "store_data": handle_store_data,
+        "command": handle_command,
+        "run_script": handle_run_script,
+        "system_status": handle_system_status,
+        "sql": handle_sql_query,
+        "retrieve_data": handle_retrieve_data,
+        "knowledge_query": handle_knowledge_query,
+        "text_extraction": handle_knowledge_query,
+        "text_generation": handle_chat,
+        "chat": handle_chat,
+        "get_persona_content": handle_persona,
+        "rebuild_index": handle_rebuild_index,
+    }
+
+
 def main():
+    configure_logging()
     # 1. Initialize application state and components
     state = AppState()
     
@@ -685,23 +698,7 @@ def main():
     state.index = build_or_load_index(state.vector_store)
     initialize_sql_engine(state)
     setup_chat_engines(state)
-    database_utils.ensure_user(state.user_id)
-
-    # 2. Define action dispatcher
-    action_handlers: Dict[str, Callable] = {
-        "store_data": handle_store_data,
-        "command": handle_command,
-        "run_script": handle_run_script,
-        "system_status": handle_system_status,
-        "sql": handle_sql_query,
-        "retrieve_data": handle_retrieve_data,
-        "knowledge_query": lambda s, c, t: handle_knowledge_query(s, c, t),
-        "text_extraction": lambda s, c, t: handle_knowledge_query(s, c, t),
-        "text_generation": lambda s, c, t: handle_chat(s, c, t), # Map text_generation to chat
-        "chat": lambda s, c, t: handle_chat(s, c, t),
-        "get_persona_content": lambda s, c: state.kaia_persona_content,
-        "rebuild_index": handle_rebuild_index,
-    }
+    handlers = action_handlers()
 
     # 3. Print welcome message
     print(f"""{config.COLOR_BLUE}
@@ -723,7 +720,7 @@ def main():
                 print(f"{config.COLOR_BLUE}Kaia: Session ended.{config.COLOR_RESET}")
                 break
 
-            process_user_input(state, query, action_handlers)
+            process_user_input(state, query, handlers)
 
         except KeyboardInterrupt:
             print(f"\n{config.COLOR_BLUE}Kaia: Exiting gracefully...{config.COLOR_RESET}")

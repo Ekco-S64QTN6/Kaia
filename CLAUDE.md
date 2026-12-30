@@ -12,15 +12,15 @@ PATH="$PWD/.venv/bin:$PATH" bash scripts/run_ci_tests.sh
 ```
 
 That is the suite CI runs (Python 3.12 in `.github/workflows/security-regressions.yml`).
-Running a single file needs the import paths: `PYTHONPATH=.:core pytest tests/<file>.py`.
+`pytest.ini` supplies the import paths for `pytest` and `pytest tests/<file>.py`.
 
 - The local `.venv` is Python 3.14. A test that passes in CI can still fail here
   if it relies on interpreter limits (see the nesting test below).
-- `tests/test_advanced_security.py` is a legacy integration test outside the CI
-  list. It fails on its own and leaves module state behind, so
-  `tests/test_capability_token_replay.py` fails when run *after* it in one
-  `pytest tests/` session. Both were already true before 2026-10-30; neither is a
-  regression. Use the CI script.
+- The advanced security and CLI heuristic tests run in CI with private fixtures.
+- `tests/test_firewall_lifecycle.py` runs real nft commands inside disposable
+  network namespaces when available. Preserve its isolation checks. Native
+  `nft add` handles existing tables and chains. The `-exist` flag prevents
+  nft from parsing the command.
 - **Stale bytecode can fake a result.** Swapping a source file for one of the
   same length within the same second leaves Python using the old `.pyc`. When a
   test result makes no sense after an edit, delete `__pycache__` first.
@@ -113,7 +113,7 @@ Committed together, after reviewing ChatGPT's PRs #85–#89.
   `tests/test_privilege_watch.py` guards both properties.
 - **Every test file must be in `scripts/run_ci_tests.sh`.** CI ran green for a whole
   PR (#95) without ever running its new test file. `tests/test_ci_covers_all_tests.py`
-  now fails on an unlisted file; legacy host-dependent scripts are excluded by name.
+  now fails on an unlisted file.
 
 ## Fixes that must not be reverted (2026-11-14)
 
@@ -125,9 +125,8 @@ From a full review against the live host. Tests named below guard each.
   "dispatched successfully": the response path had never worked.
   `tests/test_honeypot_auto_block.py` sends the request through the real gate handler.
   → **A response path needs a test that reads the gate's answer, not one that checks a
-  request was sent.** Automatic blocking is therefore live from the first deploy after
-  this date, which makes the warning above real: never self-test a canary from an AI
-  agent session.
+  request was sent.** Treat automatic blocking as live after deployment. Never
+  self-test a canary from an AI agent session.
 - **Discovery reopens its capture socket** (`network_discovery.py:_run`). The gate
   starts before Wi-Fi; one `ENETDOWN` ended the thread for four days. Do not turn the
   retry back into a `break`. `tests/test_network_discovery_reconnect.py`.

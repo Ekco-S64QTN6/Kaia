@@ -17,7 +17,7 @@ def test_unmitigation_deletes_only_exact_rule_handles(monkeypatch):
 
     def fake_run(argv):
         calls.append(argv)
-        if argv[1:4] == ["-a", "list", "chain"]:
+        if argv[1:5] == ["-a", "-n", "list", "chain"]:
             return True, "\n".join(rules.values()), ""
         if argv[1:3] == ["delete", "rule"]:
             handle = argv[-1]
@@ -42,7 +42,7 @@ def test_unmitigation_is_idempotent_when_exact_rule_is_absent(monkeypatch):
     monkeypatch.setattr("os.geteuid", lambda: 0)
     monkeypatch.setattr(
         HostExecutor, "_run_cmd",
-        staticmethod(lambda argv: (True, "chain input {\n}", "") if argv[1:4] == ["-a", "list", "chain"] else (False, "", "unexpected")),
+        staticmethod(lambda argv: (True, "chain input {\n}", "") if argv[1:5] == ["-a", "-n", "list", "chain"] else (False, "", "unexpected")),
     )
     ok, message, error = HostExecutor.execute_unmitigation("192.0.2.1")
     assert ok and "No matching" in message
