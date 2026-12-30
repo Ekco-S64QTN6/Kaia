@@ -1,12 +1,12 @@
 import os
 import re
-import sys
 import tempfile
 import stat
 import subprocess
 import logging
 import threading
 import config
+from security import control_health
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ def validation_scratch_root() -> str:
 
 class RuleEngine:
     _instance = None
-    _lock = threading.Lock() if 'threading' in sys.modules else None
+    _lock = threading.Lock()
 
     @classmethod
     def get_instance(cls):
@@ -56,6 +56,7 @@ class RuleEngine:
     def __init__(self):
         self.rules_dir = config.YARA_RULES_DIR
         self.scanner = None
+        self._rules_lock = threading.RLock()
         # A predictable shared /tmp path lets an unprivileged user race root's
         # corpus writes through a symlink. tempfile creates a fresh directory
         # atomically under sticky /tmp; keep it alive for this engine instance.
@@ -73,7 +74,8 @@ class RuleEngine:
         self.reload_rules()
 
     def register_reload_callback(self, callback):
-        self.reload_callbacks.append(callback)
+        with self._rules_lock:
+            self.reload_callbacks.append(callback)
 
     def _setup_benign_corpus(self):
         """Create clean samples in this engine's exclusively-created temp directory."""
@@ -285,7 +287,14 @@ class RuleEngine:
         if not ok:
             return False, err
 
+        # Validation can run in parallel. Publishing a file, reloading all
+        # consumers and rolling back on failure must be one serial operation.
+        with self._rules_lock:
+            return self._install_rule(filepath, rule_name, rule_text)
+
+    def _install_rule(self, filepath, rule_name, rule_text):
         temp_path = None
+        linked = False
         try:
             fd, temp_path = tempfile.mkstemp(prefix=".kaia-rule-", suffix=".tmp", dir=self.rules_dir)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -293,62 +302,67 @@ class RuleEngine:
                 f.flush()
                 os.fsync(f.fileno())
 
-            # Hard-link creation is atomic and refuses a concurrent duplicate
-            # rather than replacing an existing active rule.
             os.link(temp_path, filepath)
-            os.unlink(temp_path)
-            temp_path = None
-            self.reload_rules()
-            if self.scanner is None:
-                # Do not report successful activation when the runtime scanner
-                # cannot compile the rules directory.
-                try:
-                    os.unlink(filepath)
-                except OSError:
-                    pass
-                self.reload_rules()
-                return False, "Validated rule could not be activated by the runtime scanner."
+            linked = True
+            if not self.reload_rules():
+                raise RuntimeError("Validated rule could not be activated by the runtime scanner.")
             logger.info("Saved and activated new YARA rule: %s", filepath)
             return True, ""
         except FileExistsError:
             return False, f"Rule '{rule_name}' already exists; refusing to overwrite it."
         except Exception as exc:
             logger.error("Failed to persist/activate YARA rule %s: %s", rule_name, exc)
-            if os.path.exists(filepath):
+            if linked:
                 try:
-                    os.unlink(filepath)
-                except OSError:
-                    pass
-            self.reload_rules()
+                    if os.path.samestat(os.lstat(temp_path), os.lstat(filepath)):
+                        os.unlink(filepath)
+                    else:
+                        raise RuntimeError("rule changed during rollback")
+                except (OSError, RuntimeError) as rollback_error:
+                    control_health.report("yara", "failed", f"rule rollback failed: {rollback_error}")
+                    return False, f"Activation and rollback failed for {rule_name}. Inspect the rules directory."
+                self.reload_rules()
             return False, f"Failed to save or activate rule: {exc}"
         finally:
             if temp_path:
                 try:
                     os.unlink(temp_path)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.warning("Could not clean up temporary rule %s: %s", temp_path, exc)
 
-    def reload_rules(self):
-        if not HAS_YARA:
-            return
-        
-        filepaths = {}
-        for entry in os.listdir(self.rules_dir):
-            if entry.endswith(".yar"):
-                filepaths[entry.replace(".yar", "")] = os.path.join(self.rules_dir, entry)
-                
-        if not filepaths:
-            self.scanner = None
-            return
-            
-        try:
-            self.scanner = yara.compile(filepaths=filepaths)
-            logger.info(f"Compiled {len(filepaths)} stored YARA rules successfully.")
-            for cb in self.reload_callbacks:
-                try:
-                    cb(self.scanner)
-                except Exception as e:
-                    logger.error(f"Error executing YARA reload callback: {e}")
-        except Exception as e:
-            logger.error(f"Failed to compile stored YARA rules: {e}")
-            self.scanner = None
+    def reload_rules(self) -> bool:
+        """Publish a complete scanner to every registered consumer, or keep the old one."""
+        with self._rules_lock:
+            if not HAS_YARA:
+                control_health.report("yara", "failed", "yara-python not installed: no rule scanning")
+                return False
+            notified = []
+            try:
+                filepaths = {}
+                with os.scandir(self.rules_dir) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(".yar"):
+                            if not entry.is_file(follow_symlinks=False):
+                                raise ValueError(f"Expected a regular rule file: {entry.name}")
+                            filepaths[entry.name[:-4]] = entry.path
+                scanner = yara.compile(filepaths=filepaths) if filepaths else None
+                if filepaths and scanner is None:
+                    raise RuntimeError("No compiled YARA scanner returned")
+                for callback in self.reload_callbacks:
+                    notified.append(callback)
+                    callback(scanner)
+            except Exception as exc:
+                logger.error("Failed to load YARA rules: %s", exc)
+                for callback in reversed(notified):
+                    try:
+                        callback(self.scanner)
+                    except Exception:
+                        logger.exception("Could not restore previous YARA scanner")
+                control_health.report("yara", "failed", "could not load stored rules, see the journal")
+                return False
+            self.scanner = scanner
+            if scanner is None:
+                control_health.report("yara", "off", "no rules added yet")
+            else:
+                control_health.report("yara", "active", f"{len(filepaths)} rule files compiled")
+            return True

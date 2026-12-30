@@ -164,9 +164,13 @@ It never changes anything.
 journalctl -u kaia-health-check -n 20             # recent runs
 ```
 
-On the owner's host the expected result is `DEGRADED`: `fim` (fanotify needs
-`CAP_SYS_ADMIN`, a separate decision) and `honeypot` (4 of 5 files: the
-`/root/.ssh/authorized_keys.bak` decoy cannot be created under `ProtectHome=tmpfs`).
+When fanotify is unavailable because the gate lacks `CAP_SYS_ADMIN`, the gate
+reports `fim` as off and uses the workspace script sentinel. The sentinel also
+checks the destination of a rename. With fanotify enabled, a queue overflow
+records `fim_queue_overflow` and leaves health degraded for that gate session.
+Review changes around the event. Restarting the monitor cannot recover lost
+events. A failed reader reports failed health immediately. YARA health tracks
+the loaded rule set independently of whether fanotify is provisioned.
 
 ## Deployment model
 

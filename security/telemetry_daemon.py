@@ -238,6 +238,11 @@ class ScriptSentinelHandler(FileSystemEventHandler):
     def on_modified(self, event):
         self._check_file(event.src_path)
 
+    def on_moved(self, event):
+        # Editors commonly save by renaming a temporary file over the script.
+        if event.dest_path and not event.is_directory:
+            self._check_file(event.dest_path)
+
     def _check_file(self, filepath):
         if os.path.isdir(filepath):
             return
@@ -256,7 +261,7 @@ class ScriptSentinelHandler(FileSystemEventHandler):
             source="script_sentinel",
             actor=filepath,
             payload_hash=file_hash,
-            disposition="blocked",
+            disposition="observed",
             session_id="system_sentinel"
         )
 
@@ -272,10 +277,11 @@ def start_script_sentinel():
     os.makedirs(workspace_dir, exist_ok=True)
     
     handler = ScriptSentinelHandler()
-    _sentinel_observer = Observer()
-    _sentinel_observer.schedule(handler, path=workspace_dir, recursive=True)
-    _sentinel_observer.daemon = True
-    _sentinel_observer.start()
+    observer = Observer()
+    observer.schedule(handler, path=workspace_dir, recursive=True)
+    observer.daemon = True
+    observer.start()
+    _sentinel_observer = observer
     logger.info(f"Script Sentinel observer started on: {workspace_dir}")
 
 def stop_script_sentinel():

@@ -27,6 +27,7 @@ FAN_CLOSE_WRITE = 0x00000008
 FAN_ONDIR = 0x40000000
 FAN_CREATE = 0x00000100
 FAN_ATTRIB = 0x00000004
+FAN_Q_OVERFLOW = 0x00004000
 
 O_RDONLY = 0x00000000
 O_LARGEFILE = 0x00008000
@@ -180,6 +181,8 @@ class FIMDaemon:
             self.fan_fd = -1
             return False
             
+        control_health.report("fim", "active", "fanotify notification mode (observes, does not block)",
+                              heartbeat_interval=5.0)
         self._thread = threading.Thread(target=self._run, daemon=True, name="fim-daemon")
         self._thread.start()
         logger.info(f"FIMDaemon started successfully monitoring mount of {config.WORKSPACE_DIR}")
@@ -187,10 +190,17 @@ class FIMDaemon:
 
     def stop(self):
         self._stop_event.set()
-        if self.fan_fd >= 0:
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)
+
+    def _close_listener(self):
+        # Only the worker closes this fd. Closing it from another thread
+        # while select() waits could redirect a later read to a reused fd.
+        fd, self.fan_fd = self.fan_fd, -1
+        if fd >= 0:
             try:
-                os.close(self.fan_fd)
-            except Exception:
+                os.close(fd)
+            except OSError:
                 pass
             self.fan_fd = -1
 
@@ -245,9 +255,8 @@ class FIMDaemon:
                         data = os.read(self.fan_fd, 8192)
                     except BlockingIOError:
                         continue
-                    except Exception as e:
-                        logger.error(f"FIM read error: {e}")
-                        break
+                    if not data:
+                        raise OSError("fanotify stream closed")
                         
                     offset = 0
                     while offset + ctypes.sizeof(FanotifyEventMetadata) <= len(data):
@@ -259,6 +268,16 @@ class FIMDaemon:
                         event_pid = metadata.pid
                         event_mask = metadata.mask
                         
+                        if event_mask & FAN_Q_OVERFLOW:
+                            logger.error("fanotify queue overflowed. File events were lost.")
+                            control_health.report("fim", "degraded", "fanotify lost events since startup")
+                            try:
+                                log_security_event(
+                                    event_type="fim_queue_overflow", source="fim_daemon", actor="fanotify",
+                                    payload_hash="", disposition="unknown", session_id="system_protection",
+                                )
+                            except Exception:
+                                logger.exception("Could not record fanotify overflow")
                         if event_fd >= 0:
                             filepath = ""
                             try:
@@ -276,7 +295,7 @@ class FIMDaemon:
                                         source="fim_daemon",
                                         actor=filepath or "<unknown>",
                                         payload_hash="",
-                                        disposition="blocked",
+                                        disposition="unknown",
                                         session_id="system_protection",
                                     )
                                 except Exception:
@@ -289,6 +308,9 @@ class FIMDaemon:
 
                         offset += metadata.event_len
         except Exception as ex:
+            if self._stop_event.is_set():
+                return
+            control_health.report("fim", "failed", f"fanotify worker stopped: {ex}")
             logger.critical(f"FATAL Exception in FIMDaemon: {ex}")
             # Raise critical log to security DB to notify Policy Gate
             try:
@@ -297,12 +319,13 @@ class FIMDaemon:
                     source="fim_daemon",
                     actor="FIMDaemon",
                     payload_hash="",
-                    disposition="blocked",
+                    disposition="unknown",
                     session_id="system_protection"
                 )
             except Exception:
                 pass
-            raise ex
+        finally:
+            self._close_listener()
 
     def _is_excluded_path(self, filepath: str) -> bool:
         """Check exclusions by path-component boundaries rather than prefixes."""
@@ -366,6 +389,16 @@ class FIMDaemon:
         return bytes(content), metadata.st_size, None
 
     def _handle_event(self, filepath: str, pid: int, mask: int, event_fd: int):
+        # Each INSERT creates more fanotify events on the monitored mount.
+        # Suppress only our own accounting writes, never another process's.
+        if pid == os.getpid():
+            path = filepath.removesuffix(" (deleted)")
+            if path in (str(config.LOG_FILE_PATH), config.AUDIT_LOG_PATH) or any(
+                path == db + suffix
+                for db in (self.db_path, config.SECURITY_DB_PATH)
+                for suffix in ("", "-journal", "-wal", "-shm")
+            ):
+                return
         if self._is_excluded_path(filepath):
             return
 
@@ -388,6 +421,7 @@ class FIMDaemon:
         content, observed_size, skip_reason = self._read_event_snapshot(event_fd)
         sha = ""
         yara_matches = []
+        scan_failed = False
 
         if skip_reason:
             logger.warning(
@@ -401,7 +435,7 @@ class FIMDaemon:
                     source="fim_daemon",
                     actor=filepath,
                     payload_hash="",
-                    disposition="blocked",
+                    disposition="unknown",
                     session_id="system_protection",
                 )
             except Exception:
@@ -424,14 +458,14 @@ class FIMDaemon:
                         yara_matches = [m.rule for m in matches]
                 except Exception as e:
                     logger.error("YARA matching failed for %s: %s", filepath, e)
-                    yara_matches = ["SCAN_ERROR"]
+                    scan_failed = True
                     try:
                         log_security_event(
                             event_type="fim_yara_scan_error",
                             source="fim_daemon",
                             actor=filepath,
                             payload_hash=sha[:32] if sha else "",
-                            disposition="blocked",
+                            disposition="unknown",
                             session_id="system_protection",
                         )
                     except Exception:
@@ -446,7 +480,7 @@ class FIMDaemon:
                                 filepath, lockdown_error,
                             )
 
-        yara_str = ",".join(yara_matches) if yara_matches else ""
+        yara_str = "SCAN_ERROR" if scan_failed else ",".join(yara_matches)
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
         conn = None
@@ -469,7 +503,7 @@ class FIMDaemon:
                     source="fim_daemon",
                     actor=filepath,
                     payload_hash=sha[:32] if sha else "",
-                    disposition="blocked",
+                    disposition="unknown",
                     session_id="system_protection",
                 )
             except Exception:
@@ -491,17 +525,17 @@ class FIMDaemon:
             logger.critical("YARA result for %s: %s", filepath, yara_str)
             try:
                 log_security_event(
-                    event_type="fim_yara_match" if "SCAN_ERROR" not in yara_matches else "fim_yara_scan_error",
+                    event_type="fim_yara_match",
                     source="fim_daemon",
                     actor=filepath,
                     payload_hash=sha[:32] if sha else "",
-                    disposition="blocked",
+                    disposition="observed",
                     session_id="system_protection",
                 )
             except Exception as e:
                 logger.error("Failed to log YARA result for %s: %s", filepath, e)
 
-            if "SCAN_ERROR" not in yara_matches and self._is_security_critical_path(filepath):
+            if self._is_security_critical_path(filepath):
                 try:
                     from security.policy_gate import trigger_lockdown
                     trigger_lockdown(f"FIM YARA Match on core file: {filepath}")

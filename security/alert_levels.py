@@ -59,6 +59,7 @@ EVENT_LEVELS: Dict[str, Tuple[str, str]] = {
     # File integrity monitoring.
     "fim_yara_match": ("critical", "a file matched a YARA rule"),
     "fim_daemon_crash": ("high", "the FIM daemon stopped"),
+    "fim_queue_overflow": ("high", "the kernel dropped file events before Kaia could inspect them"),
     "fim_event_processing_failure": ("medium", "a file event could not be processed"),
     "fim_audit_write_failure": ("medium", "a FIM audit record could not be written"),
     "fim_yara_scan_error": ("medium", "a YARA scan failed"),

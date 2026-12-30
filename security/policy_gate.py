@@ -1119,20 +1119,6 @@ if __name__ == "__main__":
     # Initialize YARA Rule Engine
     rule_engine = RuleEngine.get_instance()
     
-    from security.rule_engine import HAS_YARA
-    try:
-        rule_files = sum(1 for n in os.listdir(rule_engine.rules_dir) if n.endswith(".yar"))
-    except OSError:
-        rule_files = 0
-    if not HAS_YARA:
-        control_health.report("yara", "failed", "yara-python not installed: no rule scanning")
-    elif rule_engine.scanner is not None:
-        control_health.report("yara", "active", f"{rule_files} rule files compiled")
-    elif rule_files:
-        control_health.report("yara", "failed", f"{rule_files} rule files did not compile; see the journal")
-    else:
-        control_health.report("yara", "off", "no rules added yet")
-
     # Initialize and start FIMDaemon
     fim = FIMDaemon(yara_scanner=rule_engine.scanner)
     fim_started = fim.start()
@@ -1158,8 +1144,6 @@ if __name__ == "__main__":
     else:
         # Register reload callback to dynamically update FIM rules on rule addition
         rule_engine.register_reload_callback(fim.reload_rules)
-        control_health.report("fim", "active", "fanotify notification mode (observes, does not block)",
-                              heartbeat_interval=5.0)
 
     # Initialize and start eBPF telemetry engine
     ebpf = EBPFTelemetryEngine.get_instance()
