@@ -183,6 +183,13 @@ the loaded rule set independently of whether fanotify is provisioned.
 
 ## Deployment model
 
+The installer leaves personal context, local books, environment overrides, logs
+and local tool directories out of the source copy. It keeps the deployed
+`logs/` directory and previously copied private directories accessible only
+to root. Check older installations for copies that need to be archived or
+removed. Tightening permissions cannot undo prior access. Use the journal
+for service logs from an authorized operator account.
+
 One command deploys this checkout and runs the host acceptance checks (install, trusted
 baseline, gate start, privilege-gain probe both ways, control health, decoy coverage,
 attestation): `sudo scripts/kaia-deploy-verify.sh`. If the baseline cannot be recorded it

@@ -95,8 +95,8 @@ esac
 
 # Preflight the signing secret before stopping services or changing deployed code.
 # Parse only the intended key assignment; never source the project .env as root.
-if [ ! -f "$KAIA_PROJECT_DIR/.env" ]; then
-    echo "ERROR: $KAIA_PROJECT_DIR/.env not found." >&2
+if [ -L "$KAIA_PROJECT_DIR/.env" ] || [ ! -f "$KAIA_PROJECT_DIR/.env" ]; then
+    echo "ERROR: expected a regular, non-symlink file at $KAIA_PROJECT_DIR/.env." >&2
     echo "       KAIA_CAPABILITY_TOKEN_SECRET must be set before installing." >&2
     echo "       Generate one with: openssl rand -hex 32" >&2
     exit 1
@@ -152,6 +152,8 @@ validate_deployment_symlinks() {
             esac
         done < <(find "$tree_root" \
             \( -path "$tree_root/.git" -o -path "$tree_root/.venv" -o \
+               -path "$tree_root/.aws" -o -path "$tree_root/.codex" -o -path "$tree_root/.agents" -o \
+               -path "$tree_root/core/personal_context" -o -path "$tree_root/core/data/books" -o \
                -path "$tree_root/storage" -o -path "$tree_root/logs" -o \
                -path "$tree_root/.pytest_cache" -o -path "$tree_root/tests" -o \
                -name '__pycache__' \
@@ -200,7 +202,10 @@ echo "==> Deploying code to $DEPLOY_DIR"
 mkdir -p "$DEPLOY_DIR"
 rsync -a --delete \
     --exclude '.git/' --exclude '.venv/' --exclude 'storage/' --exclude 'logs/' \
-    --exclude '.env' --exclude '__pycache__/' --exclude '*.pyc' \
+    --exclude '/.aws' --exclude '/.codex' --exclude '/.agents' \
+    --exclude '/core/personal_context' --exclude '/core/data/books' \
+    --exclude '.env' --exclude '.env.*' --exclude '*.log' --exclude '*.log.*' \
+    --exclude '__pycache__/' --exclude '*.pyc' --exclude '.ruff_cache/' \
     --exclude '.pytest_cache/' --exclude 'tests/' \
     "$KAIA_PROJECT_DIR/" "$DEPLOY_DIR/"
 
@@ -224,8 +229,14 @@ if ! validate_deployment_symlinks "$DEPLOY_DIR" deployed; then
 fi
 
 find "$DEPLOY_DIR" -path "$DEPLOY_DIR/storage" -prune -o -exec chown root:root {} +
-find "$DEPLOY_DIR" -path "$DEPLOY_DIR/storage" -prune -o -type d -exec chmod 755 {} +
-find "$DEPLOY_DIR" -path "$DEPLOY_DIR/storage" -prune -o -type f -exec chmod 644 {} +
+# Older installers could copy local data into the deployed tree. Keep those
+# directories private without deleting the operator's only remaining copy.
+find "$DEPLOY_DIR" -path "$DEPLOY_DIR/storage" -prune -o \
+    \( -path "$DEPLOY_DIR/.aws" -o -path "$DEPLOY_DIR/.codex" -o -path "$DEPLOY_DIR/.agents" -o \
+       -path "$DEPLOY_DIR/core/personal_context" -o -path "$DEPLOY_DIR/core/data/books" -o \
+       -path "$DEPLOY_DIR/logs" \) -prune -exec chmod 700 {} + -o \
+    \( -name '.env' -o -name '.env.*' -o -name '*.log' -o -name '*.log.*' \) -type f -exec chmod 600 {} + -o \
+    -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
 chmod 755 "$DEPLOY_DIR"/scripts/*.sh "$DEPLOY_DIR"/scripts/*.py 2>/dev/null || true
 echo "    $(find "$DEPLOY_DIR" -type f | wc -l) files, root:root, not writable by any other user"
 

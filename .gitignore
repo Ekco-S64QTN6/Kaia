@@ -2,7 +2,16 @@
 /logs/
 /core/data/books/
 /core/personal_context/
+/.aws
+/.codex
+/.agents
+/.venv/
+/.ruff_cache/
+/.pytest_cache/
 *.log
+*.log.*
 __pycache__/
 .env
+.env.*
+!.env.example
 VP_VULKANINFO_*.json
