@@ -92,4 +92,19 @@ def test_unit_is_unprivileged_offline_and_installed():
         assert line in unit
     installer = (ROOT / "scripts/install_services.sh").read_text()
     assert "systemctl enable --now kaia-package-verify.timer" in installer
-    assert '"kaia-package-verify.service"' in (ROOT / "scripts/kaia_health_check.py").read_text()
+    assert '"kaia-package-verify.service"' in (ROOT / "security/unit_health.py").read_text()
+
+
+def test_a_check_that_compared_nothing_is_not_a_success(monkeypatch, capsys):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("kaia_package_attest", ROOT / "scripts/kaia_package_attest.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    report = {"checked": 0, "packages": 43, "duration": 1.9, "findings": [], "errors": [],
+              "no_signed_package": ["bash-5.3.20-1"], "unowned_privileged": [], "unowned_startup": []}
+    monkeypatch.setattr(script.pa, "signed_attest", lambda: dict(report))
+    monkeypatch.setattr(script.pa, "attest", lambda: dict(report))
+    assert script.main(["--signed"]) == 2 and "nothing could be compared" in capsys.readouterr().out
+    assert script.main([]) == 2
+    report["checked"] = 12
+    assert script.main(["--signed"]) == 0 and script.main([]) == 0

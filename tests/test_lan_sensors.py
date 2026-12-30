@@ -328,3 +328,19 @@ def test_sensor_config_round_trip(tmp_path):
     (tmp_path / "key").write_text("ab" * 8)
     with pytest.raises(ValueError):
         protocol.load(tmp_path / "config.json", tmp_path / "key")
+
+
+def test_a_sensor_that_is_half_blind_says_so(monkeypatch):
+    reports = []
+    monkeypatch.setattr(lan_sensors.control_health, "report", lambda *a, **kw: reports.append(a))
+    monitor = lan_sensors.LanSensorMonitor([lan_sensors.SensorAddress("trap", "192.168.1.2", 7443)], "s" * 32)
+    answer = {"run": "r1", "last": 5, "events": [], "listening": [22, 80], "failed": [], "lost": 0}
+    monkeypatch.setattr(lan_sensors, "ask", lambda *a, **kw: dict(answer))
+    monitor.poll_once()
+    assert reports[-1][1] == "active"
+    answer.update(failed=[445], lost=40)
+    monitor.poll_once()
+    assert reports[-1][1] == "degraded" and "could not open 445" in reports[-1][2] and "40 not read in time" in reports[-1][2]
+    answer.update(failed="nonsense", lost="nonsense", listening=[])
+    monitor.poll_once()
+    assert reports[-1][1] == "degraded" and "watching 0 ports" in reports[-1][2]

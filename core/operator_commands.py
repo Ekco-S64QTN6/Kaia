@@ -14,6 +14,13 @@ from security import alert_levels, firewall_state
 logger = logging.getLogger(__name__)
 
 
+def _control_state(name: str) -> str:
+    """A control's state as the gate published it, or "unknown"."""
+    from security import control_health
+    report = control_health.load_and_evaluate(config.CONTROL_HEALTH_PATH)
+    return next((c["state"] for c in report["controls"] if c["name"] == name), "unknown")
+
+
 def _failure(action: str, response: dict) -> str:
     detail = response.get("message") or response.get("stderr") or "No reason supplied"
     label = "ERROR" if response.get("status") == "error" else "DENIED"
@@ -217,6 +224,9 @@ def dispatch(cmd_line: str, *, session_id: str, send, issue, diagnostics) -> Dic
                         output_lines.append(lbl)
                 else:
                     output_lines.append("No FIM integrity alerts recorded.")
+                state = _control_state("fim")
+                if state != "active":
+                    output_lines.append(f"The file watch is {state} at the moment: nothing new is recorded here.")
                 return {"success": True, "command": raw_cmd, "lines": output_lines}
             else:
                 output_lines.append(f"FIM audit database ({fim_db_path}) not found.")

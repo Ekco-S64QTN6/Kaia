@@ -284,6 +284,8 @@ class KaiamonSnapshot:
     snapshot_time: float = field(default_factory=time.time)
     host_telemetry: dict = field(default_factory=dict)
     services: Tuple[Any, ...] = field(default_factory=tuple)
+    # Panes whose data has not been updated for a while: {name: seconds}.
+    stale: dict = field(default_factory=dict)
 
 
 # ==================== LAYOUT MANAGER ====================
@@ -547,6 +549,21 @@ def controls_summary(health) -> str:
     return f"Controls: {health.get('overall', 'unknown').upper()}" + (f" ({', '.join(bad)})" if bad else "")
 
 
+def shown(value) -> str:
+    """A reading for the screen; one that could not be taken is never shown as 0."""
+    return "unknown" if value is None else str(value)
+
+
+def fim_line(alerts, health) -> Tuple[str, int]:
+    """(text, colour pair) for an empty file-watch pane: quiet, not running, or unreadable."""
+    if alerts is None:
+        return "cannot read the file events", 4
+    state = next((c.get("state") for c in (health or {}).get("controls", []) if c.get("name") == "fim"), None)
+    if state == "active":
+        return "No FIM alerts", 3
+    return f"File watch is {state or 'unknown'}: nothing is watched here", 4
+
+
 def controls_color(health) -> int:
     overall = (health or {}).get("overall")
     try:
@@ -630,12 +647,45 @@ def _recent_block_ips(conn, since: str) -> List[Tuple[str, str]]:
     return [(row[0], row[1]) for row in rows]
 
 
-class ThreatIntelCollector(threading.Thread):
-    """Pane 2: Threat Intelligence data collector."""
-    def __init__(self, stop_event: threading.Event) -> None:
-        super().__init__(daemon=True, name="threat-intel-collector")
+class Collector(threading.Thread):
+    """A pane's reader. One failed round is logged; it does not end the thread.
+
+    ``age()`` is how old the shown data is, so a pane that stopped being updated
+    can say so instead of showing yesterday's calm.
+    """
+    INTERVAL = 5.0
+
+    def __init__(self, stop_event: threading.Event, name: str) -> None:
+        super().__init__(daemon=True, name=name)
         self._stop_event = stop_event
         self._lock = threading.Lock()
+        self._started_at = self._collected_at = time.monotonic()
+        self._problem = ""
+
+    def collect(self) -> None:
+        raise NotImplementedError
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.collect()
+                self._collected_at, self._problem = time.monotonic(), ""
+            except Exception as e:
+                if str(e) != self._problem:
+                    self._problem = str(e)
+                    logger.exception("%s failed", self.name)
+            self._stop_event.wait(self.INTERVAL)
+
+    def age(self) -> float:
+        return time.monotonic() - self._collected_at
+
+
+class ThreatIntelCollector(Collector):
+    """Pane 2: Threat Intelligence data collector."""
+    INTERVAL = 10.0
+
+    def __init__(self, stop_event: threading.Event) -> None:
+        super().__init__(stop_event, "threat-intel-collector")
         self._data = {
             "active_blocks": 0,
             "recent_blocks": [],
@@ -653,130 +703,129 @@ class ThreatIntelCollector(threading.Thread):
         """(host drop-rule counts per hook, Kaia's own block rules, gate offline?)."""
         success, stdout = query_ruleset()
         if not success:
-            return {"input": 0, "forward": 0, "output": 0}, 0, True
+            return {}, None, True          # unknown is not zero
         return firewall_state.drop_rule_counts(stdout), firewall_state.kaia_block_rule_count(stdout), False
 
-    def run(self) -> None:
+    def collect(self) -> None:
         from security import threat_intel
-        while not self._stop_event.is_set():
-            counts, kaia_blocks, gate_offline = self._get_nft_counts()
+        counts, kaia_blocks, gate_offline = self._get_nft_counts()
+        
+        # Additional connection ping check checking both paths
+        socket_paths = []
+        if HAS_CONFIG:
+            socket_paths = [config.POLICY_GATE_SOCKET, config.POLICY_GATE_SOCKET_FALLBACK]
+        else:
+            socket_paths = ["/run/kaiacord/policy_gate.sock", "/tmp/policy_gate.sock"]
             
-            # Additional connection ping check checking both paths
-            socket_paths = []
-            if HAS_CONFIG:
-                socket_paths = [config.POLICY_GATE_SOCKET, config.POLICY_GATE_SOCKET_FALLBACK]
-            else:
-                socket_paths = ["/run/kaiacord/policy_gate.sock", "/tmp/policy_gate.sock"]
-                
-            has_alive_socket = False
-            for sock_path in socket_paths:
-                if os.path.exists(sock_path):
-                    try:
-                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                            s.settimeout(0.5)
-                            s.connect(sock_path)
-                        has_alive_socket = True
-                        break
-                    except Exception:
-                        pass
-                        
-            if not has_alive_socket:
-                gate_offline = True
-                
-            active_blocks = kaia_blocks   # Kaia's own block rules, not the host firewall's
-            
-            recent_blocks = []
-            if os.path.exists(config.SECURITY_DB_PATH):
+        has_alive_socket = False
+        for sock_path in socket_paths:
+            if os.path.exists(sock_path):
                 try:
-                    threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-                    with read_only_db(config.SECURITY_DB_PATH) as conn:
-                        unique_ips = _recent_block_ips(conn, threshold)
-
-                    for ip, blocked_at in unique_ips:
-                        rep = threat_intel.get_ip_reputation(ip)
-                        shodan = threat_intel.lookup_internetdb(ip)
-                        geo = threat_intel.lookup_geoip(ip)
-                        rep_tags = rep.get("tags", [])
-                        if not isinstance(rep_tags, list):
-                            rep_tags = []
-                        rep_score = rep.get("score")
-                        # get_ip_reputation returns score=100/tags=["unrated"] when
-                        # no cache entry exists. Never render that fallback as a
-                        # verified clean reputation.
-                        has_rated_score = (
-                            bool(rep.get("cached"))
-                            and "unrated" not in {str(tag).lower() for tag in rep_tags}
-                            and isinstance(rep_score, (int, float))
-                            and not isinstance(rep_score, bool)
-                        )
-                        recent_blocks.append({
-                            "ip": ip,
-                            "blocked_at": blocked_at,
-                            "geo": geo.get("country", "Unknown"),
-                            "tags": shodan.get("tags", []),
-                            "ports": shodan.get("ports", []),
-                            "reputation_score": int(max(0, min(100, rep_score))) if has_rated_score else None,
-                            "reputation_tags": [str(tag) for tag in rep_tags],
-                            "reputation_source": "cache" if has_rated_score else "unrated",
-                        })
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.5)
+                        s.connect(sock_path)
+                    has_alive_socket = True
+                    break
                 except Exception:
                     pass
+                    
+        if not has_alive_socket:
+            gate_offline = True
             
-            recent_assets = []
+        active_blocks = kaia_blocks   # Kaia's own block rules, not the host firewall's
+        
+        recent_blocks = []
+        if os.path.exists(config.SECURITY_DB_PATH):
             try:
-                from security.network_discovery import PassiveDiscoveryEngine
-                discovery = PassiveDiscoveryEngine.get_instance()
-                recent_assets = discovery.get_recent_assets(40)   # the radar plots every recent device
-            except Exception as e:
-                logger.error(f"Failed to fetch LAN assets: {e}")
-            # The radar lists the 5 newest; the node count is every distinct
-            # address seen in 24 h (the header showed the list length, max 5).
-            lan_nodes_24h = None
-            try:
-                since = (datetime.now(UTC) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                with read_only_db(config.ASSETS_DB_PATH) as conn:
-                    lan_nodes_24h = conn.execute(
-                        "SELECT COUNT(DISTINCT ip) FROM assets WHERE last_seen >= ?", (since,)).fetchone()[0]
-            except sqlite3.Error:
-                pass
+                threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+                with read_only_db(config.SECURITY_DB_PATH) as conn:
+                    unique_ips = _recent_block_ips(conn, threshold)
 
-            # Honeypot triggers
-            total_triggers = 0
-            last_ip = "None"
-            last_time = "None"
-            if os.path.exists(config.SECURITY_DB_PATH):
-                try:
-                    with read_only_db(config.SECURITY_DB_PATH) as conn:
-                        total_triggers, last_ip, last_time = _get_honeypot_trigger_summary(conn)
-                except Exception as e:
-                    # Not 0: nobody knows how many there were.
-                    logger.warning("Cannot read the security events: %s", e)
-                    total_triggers = None
-            honeypot_status = {
-                "last_trigger_ip": last_ip,
-                "last_trigger_time": last_time,
-                "total_triggers": total_triggers
+                for ip, blocked_at in unique_ips:
+                    rep = threat_intel.get_ip_reputation(ip)
+                    shodan = threat_intel.lookup_internetdb(ip)
+                    geo = threat_intel.lookup_geoip(ip)
+                    rep_tags = rep.get("tags", [])
+                    if not isinstance(rep_tags, list):
+                        rep_tags = []
+                    rep_score = rep.get("score")
+                    # get_ip_reputation returns score=100/tags=["unrated"] when
+                    # no cache entry exists. Never render that fallback as a
+                    # verified clean reputation.
+                    has_rated_score = (
+                        bool(rep.get("cached"))
+                        and "unrated" not in {str(tag).lower() for tag in rep_tags}
+                        and isinstance(rep_score, (int, float))
+                        and not isinstance(rep_score, bool)
+                    )
+                    recent_blocks.append({
+                        "ip": ip,
+                        "blocked_at": blocked_at,
+                        "geo": geo.get("country", "Unknown"),
+                        "tags": shodan.get("tags", []),
+                        "ports": shodan.get("ports", []),
+                        "reputation_score": int(max(0, min(100, rep_score))) if has_rated_score else None,
+                        "reputation_tags": [str(tag) for tag in rep_tags],
+                        "reputation_source": "cache" if has_rated_score else "unrated",
+                    })
+            except Exception as e:
+                logger.warning("Cannot read the recent blocks: %s", e)
+                recent_blocks = None
+        
+        recent_assets = None
+        try:
+            from security.network_discovery import PassiveDiscoveryEngine
+            discovery = PassiveDiscoveryEngine.get_instance()
+            recent_assets = discovery.get_recent_assets(40)   # the radar plots every recent device
+        except Exception as e:
+            logger.error(f"Failed to fetch LAN assets: {e}")
+        # The radar lists the 5 newest; the node count is every distinct
+        # address seen in 24 h (the header showed the list length, max 5).
+        lan_nodes_24h = None
+        try:
+            since = (datetime.now(UTC) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            with read_only_db(config.ASSETS_DB_PATH) as conn:
+                lan_nodes_24h = conn.execute(
+                    "SELECT COUNT(DISTINCT ip) FROM assets WHERE last_seen >= ?", (since,)).fetchone()[0]
+        except sqlite3.Error:
+            pass
+
+        # Honeypot triggers
+        total_triggers = 0
+        last_ip = "None"
+        last_time = "None"
+        if os.path.exists(config.SECURITY_DB_PATH):
+            try:
+                with read_only_db(config.SECURITY_DB_PATH) as conn:
+                    total_triggers, last_ip, last_time = _get_honeypot_trigger_summary(conn)
+            except Exception as e:
+                # Not 0: nobody knows how many there were.
+                logger.warning("Cannot read the security events: %s", e)
+                total_triggers = None
+        honeypot_status = {
+            "last_trigger_ip": last_ip,
+            "last_trigger_time": last_time,
+            "total_triggers": total_triggers
+        }
+
+        with self._lock:
+            self._data = {
+                "active_blocks": active_blocks,
+                "recent_blocks": recent_blocks,
+                "gate_offline": gate_offline,
+                "rules_counts": counts,
+                "recent_assets": recent_assets,
+                "lan_nodes_24h": lan_nodes_24h,
+                "honeypot_status": honeypot_status
             }
 
-            with self._lock:
-                self._data = {
-                    "active_blocks": active_blocks,
-                    "recent_blocks": recent_blocks,
-                    "gate_offline": gate_offline,
-                    "rules_counts": counts,
-                    "recent_assets": recent_assets,
-                    "lan_nodes_24h": lan_nodes_24h,
-                    "honeypot_status": honeypot_status
-                }
-            self._stop_event.wait(10.0)
 
-
-class ContainmentCollector(threading.Thread):
+class ContainmentCollector(Collector):
     """Pane 3: Containment & Sentinel data collector."""
+    INTERVAL = 2.0
+
     def __init__(self, stop_event: threading.Event) -> None:
-        super().__init__(daemon=True, name="containment-collector")
-        self._stop_event = stop_event
-        self._lock = threading.Lock()
+        super().__init__(stop_event, "containment-collector")
         self._data = {
             "lattice_str": "",
             "sandbox_tier": "",
@@ -794,130 +843,131 @@ class ContainmentCollector(threading.Thread):
         with self._lock:
             return dict(self._data)
             
-    def run(self) -> None:
-        while not self._stop_event.is_set():
-            g_lvl = config.GLOBAL_LATTICE_LEVEL
-            w_lvl = config.WORKSPACE_LATTICE_LEVEL
-            g_idx = config.LATTICE_LEVELS.index(g_lvl) if g_lvl in config.LATTICE_LEVELS else 0
-            w_idx = config.LATTICE_LEVELS.index(w_lvl) if w_lvl in config.LATTICE_LEVELS else 0
-            eff_idx = max(g_idx, w_idx)
-            eff_lvl = config.LATTICE_LEVELS[eff_idx]
-            
-            lattice_str = f"GLOBAL({g_idx}) ∩ WORKSPACE({w_idx}) → EFFECTIVE({eff_idx})"
-            sandbox_tier = eff_lvl
-            
-            cgroup_cpu = config.CGROUP_CPU_QUOTA
-            cgroup_mem = config.CGROUP_MEMORY_MAX
-            cgroup_pids = config.CGROUP_TASKS_MAX
-            
-            sentinel_alerts = 0
-            last_alert_path = "None"
-            
-            if os.path.exists(config.SECURITY_DB_PATH):
-                try:
-                    with read_only_db(config.SECURITY_DB_PATH) as conn:
-                        cursor = conn.cursor()
-                        threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+    def collect(self) -> None:
+        g_lvl = config.GLOBAL_LATTICE_LEVEL
+        w_lvl = config.WORKSPACE_LATTICE_LEVEL
+        g_idx = config.LATTICE_LEVELS.index(g_lvl) if g_lvl in config.LATTICE_LEVELS else 0
+        w_idx = config.LATTICE_LEVELS.index(w_lvl) if w_lvl in config.LATTICE_LEVELS else 0
+        eff_idx = max(g_idx, w_idx)
+        eff_lvl = config.LATTICE_LEVELS[eff_idx]
+        
+        lattice_str = f"GLOBAL({g_idx}) ∩ WORKSPACE({w_idx}) → EFFECTIVE({eff_idx})"
+        sandbox_tier = eff_lvl
+        
+        cgroup_cpu = config.CGROUP_CPU_QUOTA
+        cgroup_mem = config.CGROUP_MEMORY_MAX
+        cgroup_pids = config.CGROUP_TASKS_MAX
+        
+        sentinel_alerts = 0
+        last_alert_path = "None"
+        
+        if os.path.exists(config.SECURITY_DB_PATH):
+            try:
+                with read_only_db(config.SECURITY_DB_PATH) as conn:
+                    cursor = conn.cursor()
+                    threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+                    cursor.execute("""
+                        SELECT COUNT(*), MAX(timestamp) FROM security_events
+                        WHERE type = 'telemetry_script_sentinel_alert' AND timestamp >= ?
+                    """, (threshold,))
+                    row = cursor.fetchone()
+                    if row and row[0]:
+                        sentinel_alerts = row[0]
                         cursor.execute("""
-                            SELECT COUNT(*), MAX(timestamp) FROM security_events
+                            SELECT actor FROM security_events
                             WHERE type = 'telemetry_script_sentinel_alert' AND timestamp >= ?
+                            ORDER BY timestamp DESC LIMIT 1
                         """, (threshold,))
-                        row = cursor.fetchone()
-                        if row and row[0]:
-                            sentinel_alerts = row[0]
-                            cursor.execute("""
-                                SELECT actor FROM security_events
-                                WHERE type = 'telemetry_script_sentinel_alert' AND timestamp >= ?
-                                ORDER BY timestamp DESC LIMIT 1
-                            """, (threshold,))
-                            alert_row = cursor.fetchone()
-                            if alert_row:
-                                last_alert_path = alert_row[0]
-                except Exception as e:
-                    logger.warning("Cannot read the sentinel alerts: %s", e)
-                    sentinel_alerts = None
-            
-            fim_alerts = []
-            fim_db_path = config.FIM_DB_PATH
-            if os.path.exists(fim_db_path):
-                try:
-                    with read_only_db(fim_db_path) as conn:
-                        cursor = conn.cursor()
-                        cursor.execute("""
-                            SELECT timestamp, event_type, pid, comm, path, yara_matches, sha256
-                            FROM fim_events ORDER BY rowid DESC LIMIT 5
-                        """)
-                        rows = cursor.fetchall()
-                        for row in rows:
-                            fim_alerts.append({
-                                "timestamp": row[0], "event_type": row[1], "pid": row[2],
-                                "comm": row[3], "path": row[4], "yara_matches": row[5], "sha256": row[6]
-                            })
-                except Exception as e:
-                    logger.error(f"Failed to query FIM audit DB: {e}")
+                        alert_row = cursor.fetchone()
+                        if alert_row:
+                            last_alert_path = alert_row[0]
+            except Exception as e:
+                logger.warning("Cannot read the sentinel alerts: %s", e)
+                sentinel_alerts = None
+        
+        fim_alerts = []
+        fim_db_path = config.FIM_DB_PATH
+        if os.path.exists(fim_db_path):
+            try:
+                with read_only_db(fim_db_path) as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("""
+                        SELECT timestamp, event_type, pid, comm, path, yara_matches, sha256
+                        FROM fim_events ORDER BY rowid DESC LIMIT 5
+                    """)
+                    rows = cursor.fetchall()
+                    for row in rows:
+                        fim_alerts.append({
+                            "timestamp": row[0], "event_type": row[1], "pid": row[2],
+                            "comm": row[3], "path": row[4], "yara_matches": row[5], "sha256": row[6]
+                        })
+            except Exception as e:
+                logger.error(f"Failed to query FIM audit DB: {e}")
+                fim_alerts = None
 
-            alert_counts = {name: 0 for name in alert_levels.LEVELS}
-            if os.path.exists(config.SECURITY_DB_PATH):
-                try:
-                    with read_only_db(config.SECURITY_DB_PATH) as conn:
-                        since = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-                        rows = conn.execute(
-                            "SELECT type, COUNT(*) FROM security_events WHERE timestamp >= ? GROUP BY type",
-                            (since,),
-                        ).fetchall()
-                    alert_counts = alert_levels.count_by_level(dict(rows))
-                except Exception:
-                    pass
+        alert_counts = {name: 0 for name in alert_levels.LEVELS}
+        if os.path.exists(config.SECURITY_DB_PATH):
+            try:
+                with read_only_db(config.SECURITY_DB_PATH) as conn:
+                    since = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+                    rows = conn.execute(
+                        "SELECT type, COUNT(*) FROM security_events WHERE timestamp >= ? GROUP BY type",
+                        (since,),
+                    ).fetchall()
+                alert_counts = alert_levels.count_by_level(dict(rows))
+            except Exception as e:
+                logger.warning("Cannot count the alerts: %s", e)
+                alert_counts = None
 
-            privilege_alerts = []
-            if os.path.exists(config.SECURITY_DB_PATH):
-                try:
-                    with read_only_db(config.SECURITY_DB_PATH) as conn:
-                        cursor = conn.cursor()
-                        # Only root gains worth an operator's attention, from the last
-                        # 24 h. Routine set-user-ID execs (sudo, su) are recorded as
-                        # privilege_setuid_exec and stay out of the alert count, as do
-                        # pre-2026-11-09 'privilege_escalation' rows, which were
-                        # setuid() syscall attempts (drops included), not gains.
-                        threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-                        cursor.execute(f"""
-                            SELECT actor, timestamp, payload_hash FROM security_events
-                            WHERE type IN ({",".join("?" * len(PRIVILEGE_ALERT_EVENT_TYPES))})
-                              AND timestamp >= ?
-                            ORDER BY timestamp DESC LIMIT 3
-                        """, (*PRIVILEGE_ALERT_EVENT_TYPES, threshold))
-                        rows = cursor.fetchall()
-                        for r in rows:
-                            privilege_alerts.append({
-                                "comm_pid": r[0],
-                                "timestamp": r[1],
-                                "details": r[2]
-                            })
-                except Exception:
-                    pass
+        privilege_alerts = []
+        if os.path.exists(config.SECURITY_DB_PATH):
+            try:
+                with read_only_db(config.SECURITY_DB_PATH) as conn:
+                    cursor = conn.cursor()
+                    # Only root gains worth an operator's attention, from the last
+                    # 24 h. Routine set-user-ID execs (sudo, su) are recorded as
+                    # privilege_setuid_exec and stay out of the alert count, as do
+                    # pre-2026-11-09 'privilege_escalation' rows, which were
+                    # setuid() syscall attempts (drops included), not gains.
+                    threshold = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+                    cursor.execute(f"""
+                        SELECT actor, timestamp, payload_hash FROM security_events
+                        WHERE type IN ({",".join("?" * len(PRIVILEGE_ALERT_EVENT_TYPES))})
+                          AND timestamp >= ?
+                        ORDER BY timestamp DESC LIMIT 3
+                    """, (*PRIVILEGE_ALERT_EVENT_TYPES, threshold))
+                    rows = cursor.fetchall()
+                    for r in rows:
+                        privilege_alerts.append({
+                            "comm_pid": r[0],
+                            "timestamp": r[1],
+                            "details": r[2]
+                        })
+            except Exception as e:
+                logger.warning("Cannot read the privilege alerts: %s", e)
+                privilege_alerts = None
 
-            with self._lock:
-                self._data = {
-                    "lattice_str": lattice_str,
-                    "sandbox_tier": sandbox_tier,
-                    "cgroup_cpu": cgroup_cpu,
-                    "cgroup_mem": cgroup_mem,
-                    "cgroup_pids": cgroup_pids,
-                    "sentinel_alerts": sentinel_alerts,
-                    "last_alert_path": last_alert_path,
-                    "fim_alerts": fim_alerts,
-                    "privilege_alerts": privilege_alerts,
-                    "alert_counts_24h": alert_counts,
-                }
-            self._stop_event.wait(2.0)
+        with self._lock:
+            self._data = {
+                "lattice_str": lattice_str,
+                "sandbox_tier": sandbox_tier,
+                "cgroup_cpu": cgroup_cpu,
+                "cgroup_mem": cgroup_mem,
+                "cgroup_pids": cgroup_pids,
+                "sentinel_alerts": sentinel_alerts,
+                "last_alert_path": last_alert_path,
+                "fim_alerts": fim_alerts,
+                "privilege_alerts": privilege_alerts,
+                "alert_counts_24h": alert_counts,
+            }
 
 
-class SystemSecurityCollector(threading.Thread):
+class SystemSecurityCollector(Collector):
     """Pane 4: System Security data collector."""
+    INTERVAL = 5.0
+
     def __init__(self, stop_event: threading.Event) -> None:
-        super().__init__(daemon=True, name="system-security-collector")
-        self._stop_event = stop_event
-        self._lock = threading.Lock()
+        super().__init__(stop_event, "system-security-collector")
         self._data = {
             "tokens_active": 0,
             "tokens_expired": 0,
@@ -941,68 +991,66 @@ class SystemSecurityCollector(threading.Thread):
         # Incremental: reads only what the gate appended since the last poll.
         return self._token_counter.counts(config.AUDIT_LOG_PATH)
 
-    def run(self) -> None:
-        while not self._stop_event.is_set():
-            active, expired, rejected = self._parse_tokens()
-            
-            success, stdout = query_ruleset()
-            counts = firewall_state.drop_rule_counts(stdout) if success else {"input": 0, "forward": 0, "output": 0}
+    def collect(self) -> None:
+        active, expired, rejected = self._parse_tokens()
+        
+        success, stdout = query_ruleset()
+        counts = firewall_state.drop_rule_counts(stdout) if success else {}
 
-            gate_running = False
-            gate_pid = 0
-            gate_uptime = "N/A"
+        gate_running = False
+        gate_pid = 0
+        gate_uptime = "N/A"
+        
+        socket_paths = []
+        if HAS_CONFIG:
+            socket_paths = [config.POLICY_GATE_SOCKET, config.POLICY_GATE_SOCKET_FALLBACK]
+        else:
+            socket_paths = ["/run/kaiacord/policy_gate.sock", "/tmp/policy_gate.sock"]
             
-            socket_paths = []
-            if HAS_CONFIG:
-                socket_paths = [config.POLICY_GATE_SOCKET, config.POLICY_GATE_SOCKET_FALLBACK]
-            else:
-                socket_paths = ["/run/kaiacord/policy_gate.sock", "/tmp/policy_gate.sock"]
-                
-            socket_exists = any(os.path.exists(p) for p in socket_paths)
-            if socket_exists:
-                try:
-                    gate_pid = find_program(SERVICE_PROGRAMS["PolicyGate"])
-                    if gate_pid:
-                        gate_running = True
-                        uptime_res = subprocess.run(["ps", "-o", "etime=", "-p", str(gate_pid)], capture_output=True, text=True)
-                        if uptime_res.returncode == 0:
-                            gate_uptime = uptime_res.stdout.strip()
-                except Exception:
-                    pass
-            
-            # Yara rules count
-            yara_rules_count = 0
+        socket_exists = any(os.path.exists(p) for p in socket_paths)
+        if socket_exists:
             try:
-                if os.path.exists(config.YARA_RULES_DIR):
-                    yara_rules_count = len([f for f in os.listdir(config.YARA_RULES_DIR) if f.endswith(".yar")])
+                gate_pid = find_program(SERVICE_PROGRAMS["PolicyGate"])
+                if gate_pid:
+                    gate_running = True
+                    uptime_res = subprocess.run(["ps", "-o", "etime=", "-p", str(gate_pid)], capture_output=True, text=True)
+                    if uptime_res.returncode == 0:
+                        gate_uptime = uptime_res.stdout.strip()
             except Exception:
                 pass
+        
+        # Yara rules count
+        try:
+            yara_rules_count = len([f for f in os.listdir(config.YARA_RULES_DIR) if f.endswith(".yar")])
+        except FileNotFoundError:
+            yara_rules_count = 0
+        except OSError:
+            yara_rules_count = None
 
-            # Lockdown: read from the ruleset fetched above, not from the unit state.
-            lockdown_state = lockdown_state_from_ruleset(success, stdout)
-            lockdown_active = lockdown_state == "active"
+        # Lockdown: read from the ruleset fetched above, not from the unit state.
+        lockdown_state = lockdown_state_from_ruleset(success, stdout)
+        lockdown_active = lockdown_state == "active"
 
-            # What each security control is actually doing, as the gate last published it.
-            if HAS_CONFIG:
-                health = control_health.load_and_evaluate(config.CONTROL_HEALTH_PATH)
-            else:
-                health = control_health.evaluate(None, time.time(), "configuration unavailable")
+        # What each security control is actually doing, as the gate last published it.
+        if HAS_CONFIG:
+            health = control_health.load_and_evaluate(config.CONTROL_HEALTH_PATH)
+        else:
+            health = control_health.evaluate(None, time.time(), "configuration unavailable")
 
-            with self._lock:
-                self._data = {
-                    "tokens_active": active,
-                    "tokens_expired": expired,
-                    "tokens_rejected": rejected,
-                    "rules_counts": counts,
-                    "gate_running": gate_running,
-                    "gate_pid": gate_pid,
-                    "gate_uptime": gate_uptime,
-                    "yara_rules_count": yara_rules_count,
-                    "lockdown_active": lockdown_active,
-                    "lockdown_state": lockdown_state,
-                    "control_health": health,
-                }
-            self._stop_event.wait(5.0)
+        with self._lock:
+            self._data = {
+                "tokens_active": active,
+                "tokens_expired": expired,
+                "tokens_rejected": rejected,
+                "rules_counts": counts,
+                "gate_running": gate_running,
+                "gate_pid": gate_pid,
+                "gate_uptime": gate_uptime,
+                "yara_rules_count": yara_rules_count,
+                "lockdown_active": lockdown_active,
+                "lockdown_state": lockdown_state,
+                "control_health": health,
+            }
 
 
 class ServiceCollector:
@@ -1689,6 +1737,7 @@ class CollectorManager:
       - Produce immutable KaiamonSnapshot objects for the UI
       - Manage subprocess cleanup
     """
+    STALE_SECONDS = 60.0
 
     def __init__(self) -> None:
         self._stop_event = threading.Event()
@@ -1751,7 +1800,10 @@ class CollectorManager:
             containment=containment,
             system_security=system_security,
             host_telemetry=hw_telemetry,
-            services=services
+            services=services,
+            stale={name: int(collector.age()) for name, collector in (
+                ("threat_intel", self._threat_intel), ("containment", self._containment),
+                ("system_security", self._system_security)) if collector.age() > self.STALE_SECONDS},
         )
 
 
@@ -1781,6 +1833,7 @@ class KaiamonUI:
         self._responses = []
         self._response_scroll = 0
         self._lockdown_pending = False
+        self._frame_problem = ""
         self._cmd_stop = threading.Event()
         threading.Thread(target=self._command_worker, daemon=True, name="cmd-worker").start()
 
@@ -1835,12 +1888,14 @@ class KaiamonUI:
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
 
+        crash = None
         try:
             curses.wrapper(self._main_loop)
         except KeyboardInterrupt:
             pass
-        except Exception:
-            pass
+        except Exception as e:
+            logger.exception("The dashboard stopped")
+            crash = e
         finally:
             self._running = False
             self._cmd_stop.set()
@@ -1848,6 +1903,10 @@ class KaiamonUI:
             self._restore_terminal()
             signal.signal(signal.SIGINT, original_sigint)
             signal.signal(signal.SIGTERM, original_sigterm)
+        if crash is not None:
+            # After the terminal is back: a window that closes without a word looks like "q".
+            print(f"The dashboard stopped: {type(crash).__name__}: {crash}", file=sys.stderr)
+            sys.exit(1)
 
     def _signal_handler(self, signum: int, frame) -> None:
         """Handle SIGINT / SIGTERM by requesting clean shutdown."""
@@ -1904,8 +1963,11 @@ class KaiamonUI:
                 snapshot = self._collector_mgr.take_snapshot()
                 self._draw_frame(snapshot)
                 stdscr.refresh()
-            except Exception:
-                pass  # Never crash the UI loop
+            except Exception as e:
+                # Never crash the UI loop, but say it once: a frozen screen looks calm.
+                if str(e) != self._frame_problem:
+                    self._frame_problem = str(e)
+                    logger.exception("Could not draw the dashboard")
 
     # ==================== Input Handling ====================
 
@@ -2109,13 +2171,16 @@ class KaiamonUI:
             self._safe_addstr(ty, tx, "⚠ POLICY GATE OFFLINE".center(tw), curses.color_pair(5) | curses.A_BOLD)
             ty += 2
             
-        self._safe_addstr(ty, tx, f"Kaia Blocks: {info.get('active_blocks', 0)}", curses.color_pair(2) | curses.A_BOLD)
+        self._safe_addstr(ty, tx, f"Kaia Blocks: {shown(info.get('active_blocks'))}", curses.color_pair(2) | curses.A_BOLD)
         ty += 1
         
         self._safe_addstr(ty, tx, "Recent Blocks:", curses.color_pair(1) | curses.A_BOLD)
         ty += 1
         
-        for item in info.get("recent_blocks", []):
+        if info.get("recent_blocks") is None:
+            self._safe_addstr(ty, tx, " cannot read events", curses.color_pair(4))
+            ty += 1
+        for item in info.get("recent_blocks") or []:
             if ty >= pane.y + pane.height - 1:
                 break
             ip = item.get("ip")
@@ -2135,7 +2200,10 @@ class KaiamonUI:
         # Add LAN Assets
         self._safe_addstr(ty, tx, "LAN Assets (L2/L3 Passive):", curses.color_pair(1) | curses.A_BOLD)
         ty += 1
-        for asset in info.get("recent_assets", []):
+        if info.get("recent_assets") is None:
+            self._safe_addstr(ty, tx, " cannot read the device list", curses.color_pair(4))
+            ty += 1
+        for asset in info.get("recent_assets") or []:
             if ty >= pane.y + pane.height - 1:
                 break
             ip = asset.get("ip")
@@ -2202,9 +2270,10 @@ class KaiamonUI:
         # Add FIM Alerts
         self._safe_addstr(cy, cx, "FIM Alerts (fanotify):", curses.color_pair(1) | curses.A_BOLD)
         cy += 1
-        fim_alerts = info.get("fim_alerts", [])
+        fim_alerts = info.get("fim_alerts")
         if not fim_alerts:
-            self._safe_addstr(cy, cx + 2, "No FIM alerts", curses.color_pair(3))
+            text, color = fim_line(fim_alerts, snap.system_security.get("control_health"))
+            self._safe_addstr(cy, cx + 2, text, curses.color_pair(color))
             cy += 1
         else:
             for alert in fim_alerts:
@@ -2219,17 +2288,23 @@ class KaiamonUI:
                 cy += 1
         cy += 1
 
-        counts = info.get("alert_counts_24h") or {}
-        crit, high = counts.get("critical", 0), counts.get("high", 0)
-        self._safe_addstr(cy, cx, f"Alerts (24h): {crit} critical, {high} high, {counts.get('medium', 0)} medium"[:cw],
-                          curses.color_pair(5) | curses.A_BOLD if crit or high else curses.color_pair(3))
+        counts = info.get("alert_counts_24h")
+        if counts:
+            crit, high = counts.get("critical", 0), counts.get("high", 0)
+            self._safe_addstr(cy, cx, f"Alerts (24h): {crit} critical, {high} high, {counts.get('medium', 0)} medium"[:cw],
+                              curses.color_pair(5) | curses.A_BOLD if crit or high else curses.color_pair(3))
+        else:
+            self._safe_addstr(cy, cx, "Alerts (24h): cannot read events", curses.color_pair(4))
         cy += 2
 
         # Add Privilege Escalation Alerts
         self._safe_addstr(cy, cx, "Privilege Escalations (eBPF):", curses.color_pair(1) | curses.A_BOLD)
         cy += 1
-        privs = info.get("privilege_alerts", [])
-        if not privs:
+        privs = info.get("privilege_alerts")
+        if privs is None:
+            self._safe_addstr(cy, cx + 2, "cannot read events", curses.color_pair(4))
+            cy += 1
+        elif not privs:
             self._safe_addstr(cy, cx + 2, "No privilege alerts", curses.color_pair(3))
             cy += 1
         else:
@@ -2267,11 +2342,11 @@ class KaiamonUI:
         self._safe_addstr(sy, sx, "Firewall Statistics", curses.color_pair(1) | curses.A_BOLD)
         sy += 1
         counts = info.get("rules_counts", {})
-        self._safe_addstr(sy, sx + 2, f"Input DROP:   {counts.get('input', 0)}", curses.color_pair(6))
+        self._safe_addstr(sy, sx + 2, f"Input DROP:   {shown(counts.get('input'))}", curses.color_pair(6))
         sy += 1
-        self._safe_addstr(sy, sx + 2, f"Forward DROP: {counts.get('forward', 0)}", curses.color_pair(6))
+        self._safe_addstr(sy, sx + 2, f"Forward DROP: {shown(counts.get('forward'))}", curses.color_pair(6))
         sy += 1
-        self._safe_addstr(sy, sx + 2, f"Output DROP:  {counts.get('output', 0)}", curses.color_pair(6))
+        self._safe_addstr(sy, sx + 2, f"Output DROP:  {shown(counts.get('output'))}", curses.color_pair(6))
         sy += 2
         
         self._safe_addstr(sy, sx, "Policy Gate Health", curses.color_pair(1) | curses.A_BOLD)
@@ -2286,7 +2361,7 @@ class KaiamonUI:
         # Add YARA rules count
         self._safe_addstr(sy, sx, "YARA Rule Pipeline", curses.color_pair(1) | curses.A_BOLD)
         sy += 1
-        self._safe_addstr(sy, sx + 2, f"Active Rules: {info.get('yara_rules_count', 0)}", curses.color_pair(6))
+        self._safe_addstr(sy, sx + 2, f"Active Rules: {shown(info.get('yara_rules_count'))}", curses.color_pair(6))
         sy += 2
 
         # Add Lockdown Status
@@ -2357,6 +2432,10 @@ class KaiamonUI:
             self._draw_threat_intel_pane(snap)
             self._draw_containment_pane(snap)
             self._draw_system_security_pane(snap)
+            for name, seconds in snap.stale.items():
+                pane = self._layout.panes[name]
+                self._safe_addstr(pane.y, pane.x + pane.width - 28, f" NOT UPDATED FOR {seconds // 60} MIN ",
+                                  curses.color_pair(5) | curses.A_BOLD)
             self._draw_command_pane(snap)
         except curses.error:
             pass

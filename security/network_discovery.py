@@ -1,5 +1,4 @@
 import os
-import sys
 import time
 import socket
 import struct
@@ -10,6 +9,7 @@ from collections import OrderedDict
 from queue import Empty, Full, Queue
 from security import control_health
 from security.db import log_security_event
+from security.readonly_db import read_only_db
 import config
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,7 @@ class PassiveDiscoveryEngine:
         self.asset_db_prune_interval = ASSET_DB_PRUNE_INTERVAL
         self._assets_since_prune = 0
         self._new_device_reports = []
+        self._gateway = {"ip": None, "mac": None, "seen": 0.0, "read": 0.0, "told": {}}
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -195,38 +196,17 @@ class PassiveDiscoveryEngine:
                 self.enrichment_queue.task_done()
 
     def get_recent_assets(self, n=20) -> list:
-        assets = []
+        """The devices seen last. Raises when the list cannot be read: that is not "none"."""
         if not os.path.exists(config.ASSETS_DB_PATH):
-            return assets
-        conn = None
-        try:
-            conn = sqlite3.connect(config.ASSETS_DB_PATH)
-            cursor = conn.cursor()
-            cursor.execute("""
+            return []
+        with read_only_db(config.ASSETS_DB_PATH) as conn:
+            rows = conn.execute("""
                 SELECT ip, mac, hostname, vendor, detection_vector, first_seen, last_seen
                 FROM assets
                 ORDER BY last_seen DESC LIMIT ?
-            """, (n,))
-            rows = cursor.fetchall()
-            for r in rows:
-                assets.append({
-                    "ip": r[0],
-                    "mac": r[1],
-                    "hostname": r[2],
-                    "vendor": r[3],
-                    "detection_vector": r[4],
-                    "first_seen": r[5],
-                    "last_seen": r[6]
-                })
-        except Exception as e:
-            logger.error(f"Error querying assets DB: {e}")
-        finally:
-            try:
-                if conn:
-                    conn.close()
-            except Exception:
-                pass
-        return assets
+            """, (n,)).fetchall()
+        return [dict(zip(("ip", "mac", "hostname", "vendor", "detection_vector", "first_seen", "last_seen"), row))
+                for row in rows]
 
     # Seconds between attempts to (re)open the capture socket.
     CAPTURE_RETRY_SECONDS = 5.0
@@ -334,7 +314,63 @@ class PassiveDiscoveryEngine:
         if oper == 1 or oper == 2:  # Request or Reply
             ip = socket.inet_ntoa(spa)
             mac = ":".join(f"{b:02x}" for b in sha)
+            self._check_gateway(ip, mac)
             self._log_asset(ip, mac, "Unknown", "ARP")
+
+    GATEWAY_REFRESH_SECONDS = 60.0
+    GATEWAY_FORGET_SECONDS = 600.0
+
+    def _gateway_ip(self, now: float) -> str | None:
+        """The default router's address, read again every minute."""
+        if now - self._gateway["read"] >= self.GATEWAY_REFRESH_SECONDS:
+            self._gateway["read"] = now
+            try:
+                with open("/proc/net/route", encoding="ascii") as f:
+                    rows = [line.split() for line in f][1:]
+                found = [r[2] for r in rows if len(r) > 3 and r[1] == "00000000" and int(r[3], 16) & 2]
+                ip = socket.inet_ntoa(struct.pack("=L", int(found[0], 16))) if found else None
+            except (OSError, ValueError, IndexError):
+                ip = None
+            if ip != self._gateway["ip"]:
+                self._gateway.update(ip=ip, mac=self._last_mac_of(ip) if ip else None, seen=now)
+        return self._gateway["ip"]
+
+    @staticmethod
+    def _last_mac_of(ip: str) -> str | None:
+        try:
+            conn = sqlite3.connect(config.ASSETS_DB_PATH, timeout=2.0)
+            try:
+                row = conn.execute("SELECT mac FROM assets WHERE ip = ? ORDER BY last_seen DESC LIMIT 1", (ip,)).fetchone()
+            finally:
+                conn.close()
+            return row[0] if row else None
+        except sqlite3.Error:
+            return None
+
+    def _check_gateway(self, ip: str, mac: str) -> None:
+        """Another device answering for the router's address reads what this computer sends.
+
+        A replaced router looks the same, so this only reports. The known address
+        is kept while its owner still speaks, so a contest is not learned as normal.
+        """
+        now = time.time()
+        if ip != self._gateway_ip(now):
+            return
+        known = self._gateway["mac"]
+        if known is None or mac == known:
+            self._gateway.update(mac=mac, seen=now)
+            return
+        told = self._gateway["told"]
+        if (mac not in told or now - told[mac] >= 3600) and len(told) < 100:
+            told[mac] = now
+            logger.critical("The router %s was %s and now answers as %s", ip, known, mac)
+            log_security_event(event_type="gateway_address_changed", source="network_discovery", actor=ip,
+                               payload_hash=f"was {known}, now {mac}"
+                                            + (f" ({self.oui[mac.replace(':', '').upper()[:6]]})"
+                                               if mac.replace(":", "").upper()[:6] in self.oui else ""),
+                               disposition="observed", session_id="system_protection")
+        if now - self._gateway["seen"] >= self.GATEWAY_FORGET_SECONDS:
+            self._gateway.update(mac=mac, seen=now)
 
     def _parse_ipv4(self, payload: bytes, src_mac_str: str):
         # Validate the IPv4 header and length before interpreting transport bytes.
@@ -367,10 +403,10 @@ class PassiveDiscoveryEngine:
             return
         udp_payload = udp_segment[8:udp_length]
 
-        if dport == 5353:  # mDNS queries / responses
-            self._parse_mdns(udp_payload, src_ip, src_mac_str)
-        elif dport == 5355:  # LLMNR queries / responses
-            self._parse_llmnr(udp_payload, src_ip, src_mac_str)
+        if sport == 5353 or dport == 5353:
+            self._log_asset(src_ip, src_mac_str, self._announced_name(udp_payload), "mDNS")
+        elif sport == 5355 or dport == 5355:
+            self._log_asset(src_ip, src_mac_str, self._announced_name(udp_payload), "LLMNR")
         elif dport == 1900:  # SSDP announcements / search requests
             self._parse_ssdp(udp_payload, src_ip, src_mac_str)
 
@@ -386,15 +422,32 @@ class PassiveDiscoveryEngine:
                 source_port=sport,
             )
 
-    def _parse_mdns(self, payload: bytes, ip: str, mac: str):
-        name = self._parse_dns_name(payload)
-        if name:
-            self._log_asset(ip, mac, name, "mDNS")
+    @classmethod
+    def _announced_name(cls, payload: bytes) -> str:
+        """The name a device gives for its own address, or "Unknown".
 
-    def _parse_llmnr(self, payload: bytes, ip: str, mac: str):
-        name = self._parse_dns_name(payload)
-        if name:
-            self._log_asset(ip, mac, name, "LLMNR")
+        Only an answer says anything about its sender. A question holds the name
+        the sender is looking for, and that used to be stored as the sender's own:
+        a phone looking for a printer became the printer.
+        """
+        if len(payload) < 12 or not payload[2] & 0x80:
+            return "Unknown"
+        questions, *records = struct.unpack("!4H", payload[4:12])
+        offset = 12
+        for _ in range(min(questions, 32)):
+            _, offset = cls._read_dns_name(payload, offset)
+            if offset is None:
+                return "Unknown"
+            offset += 4
+        for _ in range(min(sum(records), 64)):
+            labels, offset = cls._read_dns_name(payload, offset)
+            if offset is None or offset + 10 > len(payload):
+                break
+            kind, _, _, length = struct.unpack("!HHIH", payload[offset:offset + 10])
+            offset += 10 + length
+            if kind in (1, 28) and labels and offset <= len(payload):      # A, AAAA
+                return ".".join(label.decode("utf-8", "ignore") for label in labels) or "Unknown"
+        return "Unknown"
 
     def _parse_ssdp(self, payload: bytes, ip: str, mac: str):
         try:
@@ -588,26 +641,6 @@ class PassiveDiscoveryEngine:
         candidates.sort(key=lambda item: item[:2], reverse=True)
         return candidates[0][2]
 
-    def _parse_dns_name(self, payload: bytes, offset: int = 12) -> str:
-        parts = []
-        try:
-            while offset < len(payload):
-                length = payload[offset]
-                if length == 0:
-                    break
-                if (length & 0xC0) == 0xC0:  # Compression pointer
-                    break
-                offset += 1
-                if offset + length > len(payload):
-                    break
-                part = payload[offset:offset+length].decode("utf-8", "ignore")
-                parts.append(part)
-                offset += length
-            return ".".join(parts)
-        except Exception:
-            pass
-        return ""
-
     @staticmethod
     def _decode_netbios_name(encoded: bytes) -> str:
         """Decode the 32 A-P nibble characters representing a 16-byte NBNS name.
@@ -664,7 +697,8 @@ class PassiveDiscoveryEngine:
         if not ip:
             return
 
-        key = (mac, ip)
+        # A name is news even right after a packet that had none.
+        key = (mac, ip, hostname not in ("Unknown", "") and not hostname.startswith("SSDP"))
         if self._is_recent_duplicate(key, now):
             return
 
@@ -687,7 +721,7 @@ class PassiveDiscoveryEngine:
             new_device = row is None and self._is_new_device(cursor, mac, now)
             if row:
                 db_hostname, first_seen = row
-                final_hostname = db_hostname if db_hostname != "Unknown" else hostname
+                final_hostname = hostname if self._says_little(db_hostname) and hostname else db_hostname
                 cursor.execute(
                     "UPDATE assets SET hostname = ?, last_seen = ? WHERE ip = ? AND mac = ?",
                     (final_hostname, ts_str, ip, mac),
@@ -718,6 +752,11 @@ class PassiveDiscoveryEngine:
             if new_device:
                 self._report_new_device(ip, mac, hostname, vendor, now)
             self._queue_enrichment(ip, mac)
+
+    @staticmethod
+    def _says_little(name: str) -> bool:
+        """No name, or one an earlier version took from what the device was looking for."""
+        return (not name or name == "Unknown" or name.startswith(("SSDP", "_")) or "._tcp" in name or "._udp" in name)
 
     # A network is learned for a day before a device on it can be news.
     NEW_DEVICE_LEARNING_SECONDS = 86400

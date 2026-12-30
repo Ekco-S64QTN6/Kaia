@@ -11,6 +11,8 @@ Wants=network-pre.target
 [Service]
 Type=oneshot
 Environment=KAIA_STATE_DIR=__STATE_DIR__
+# Never run a .pyc somebody left beside the source (see kaia-policy-gate.service).
+Environment=PYTHONPYCACHEPREFIX=/run/kaia-no-pycache PYTHONDONTWRITEBYTECODE=1
 # core/config.py exits at import without the signing secret, so without this
 # line the unit failed on every boot and no recorded block was ever re-applied.
 EnvironmentFile=/etc/kaia/secret.env

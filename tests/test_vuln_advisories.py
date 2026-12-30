@@ -75,4 +75,4 @@ def test_unit_is_unprivileged_and_installed():
     for line in ("DynamicUser=yes", "CapabilityBoundingSet=\n", "ProtectSystem=strict", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"):
         assert line in unit
     assert "systemctl enable --now kaia-vuln-check.timer" in (ROOT / "scripts/install_services.sh").read_text()
-    assert '"kaia-vuln-check.service"' in (ROOT / "scripts/kaia_health_check.py").read_text()
+    assert '"kaia-vuln-check.service"' in (ROOT / "security/unit_health.py").read_text()

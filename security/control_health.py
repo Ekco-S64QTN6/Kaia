@@ -53,7 +53,8 @@ GATE_CONTROLS = (
     "policy_gate", "tamper_detection", "privilege_watch", "fim", "yara", "ebpf",
     "honeypot", "decoy_listeners", "discovery", "pacman_monitor", "package_attestation",
     "secret_exposure", "security_db", "audit_ledger", "firewall",
-    "exec_baseline", "conn_baseline", "delete_rate_baseline", "backup", "lan_sensors",
+    "exec_baseline", "conn_baseline", "delete_rate_baseline", "kernel_baseline", "kernel_watch",
+    "persistence_watch", "backup", "lan_sensors",
 )
 
 

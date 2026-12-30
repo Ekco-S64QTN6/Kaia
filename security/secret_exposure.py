@@ -55,8 +55,10 @@ def scan_file(path: str, exact: Dict[str, bytes]) -> List[Tuple[str, int]]:
     hits: Dict[str, int] = {}
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+        if not stat.S_ISREG(st.st_mode):
             return []
+        if st.st_size > MAX_FILE_BYTES:
+            raise ValueError("larger than the scan reads")
         carry = b""
         lines_before = 0      # newlines in the data preceding `carry`
         while True:
@@ -98,14 +100,19 @@ def _matchers(exact: Dict[str, bytes]):
             yield name, re.compile(re.escape(value))
 
 
-def iter_files(scopes: Iterable[str], skip_paths: Iterable[str] = ()) -> Iterable[str]:
-    """Regular files under each scope, never following symlinks or crossing filesystems."""
+def iter_files(scopes: Iterable[str], skip_paths: Iterable[str] = (), unread: Optional[list] = None) -> Iterable[str]:
+    """Regular files under each scope, never following symlinks or crossing filesystems.
+
+    What cannot be looked into is added to ``unread``: an unread folder is not a clean one.
+    """
+    unread = [] if unread is None else unread
     skip = {os.path.realpath(p) for p in skip_paths}
     seen_dirs = set()
     for scope in scopes:
         try:
             root_st = os.lstat(scope)
         except OSError:
+            unread.append(scope)
             continue
         if stat.S_ISREG(root_st.st_mode):
             if os.path.realpath(scope) not in skip:
@@ -123,6 +130,7 @@ def iter_files(scopes: Iterable[str], skip_paths: Iterable[str] = ()) -> Iterabl
             try:
                 entries = list(os.scandir(directory))
             except OSError:
+                unread.append(directory)
                 continue
             for entry in entries:
                 try:
@@ -145,7 +153,8 @@ def scan(scopes: Iterable[str], live_secret: Optional[str] = None, skip_paths: I
     findings: List[dict] = []
     files = total = 0
     truncated = False
-    for path in iter_files(scopes, skip_paths):
+    unread: List[str] = []
+    for path in iter_files(scopes, skip_paths, unread):
         files += 1
         if files > MAX_FILES or total > MAX_TOTAL_BYTES:
             truncated = True
@@ -153,14 +162,17 @@ def scan(scopes: Iterable[str], live_secret: Optional[str] = None, skip_paths: I
         try:
             total += os.lstat(path).st_size
             hits = scan_file(path, exact)
-        except OSError:
+        except FileNotFoundError:
+            continue              # rotated away since it was listed
+        except (OSError, ValueError):
+            unread.append(path)
             continue
         for name, line in hits:
             if len(findings) >= MAX_FINDINGS:
                 truncated = True
                 break
             findings.append({"path": path, "line": line, "pattern": name})
-    return {"files": files, "bytes": total, "findings": findings, "truncated": truncated,
+    return {"files": files, "bytes": total, "findings": findings, "truncated": truncated, "unread": unread,
             "duration": round(time.time() - started, 1)}
 
 
@@ -205,9 +217,11 @@ class SecretExposureMonitor:
             except Exception as e:
                 logger.error("Could not record secret exposure event: %s", e)
         self._reported = set(current)
-        state = "degraded" if report["truncated"] else "active"
+        unread = report["unread"]
+        state = "degraded" if report["truncated"] or unread else "active"
         detail = (f"{report['files']} files, {report['bytes'] // (1024 * 1024)} MiB scanned; "
-                  f"{len(current)} exposures" + ("; scan hit its limits" if report["truncated"] else ""))
+                  f"{len(current)} exposures" + ("; scan hit its limits" if report["truncated"] else "")
+                  + (f"; could not read {len(unread)}, first {unread[0]}" if unread else ""))
         if not self._secret:
             state, detail = "degraded", detail + "; live signing secret unavailable to compare"
         control_health.report("secret_exposure", state, detail, heartbeat_interval=60.0)

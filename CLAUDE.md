@@ -168,6 +168,27 @@ From a full review against the live host. Tests named below guard each.
 - **A unit file is proven by starting it.** The two mistakes in this change that no test had caught
   were found by running the units on the host's kernel in a throwaway virtual machine.
 
+## Fixes that must not be reverted (2026-12-30)
+
+- **`#1001 ALL=(ALL) …` in sudoers is a rule for a user number, not a comment**
+  (`privilege_watch.py`). `tests/test_watch_repairs.py`.
+- **A bait file is watched by inode, so it is looked at again every 30 s** (`honeypot.py`). Through
+  `BindReadOnlyPaths` a replaced canary still shows the old file: only `st_nlink == 0` tells.
+- **The exec probe's directory parts are `u8`, not `char`** (`ebpf_telemetry.py`). Python cuts a
+  `char` array at its first zero byte, which loses everything after the first part.
+- **Watchers save what they have seen only after the report was delivered** (`persistence_watch.py`),
+  and keep the old text until then. Otherwise a report that has to be repeated has forgotten why.
+- **A capability on a packaged file is judged by change time against install date**
+  (`package_attestation.py`). pacman does not record capabilities; do not add an exception list.
+- **`security/persistence_watch.py` treats a drop-in for one of Kaia's units as suspicious, and in the
+  home only for `kaia-notify`.** The owner has other units of their own whose names begin with `kaia-`.
+- **`PYTHONPYCACHEPREFIX` in the gate's unit:** a planted `.pyc` with the source's date and size runs in
+  its place, and the hash of the source stays right.
+- **A display's collector survives a failed round** (`kaia_dashboard.Collector`), unknown is `None`, and
+  the HUD measures the time since the last snapshot itself. `tests/test_unknown_is_not_zero.py`.
+- **`kaia-lockdown.sh` locks down with every argument except exactly `--check`.**
+- The new watches only report. Like the privilege watch they never call `trigger_lockdown`.
+
 ## Reviewed and correct — do not "fix"
 
 - **Single-use capability tokens** (#86). Every production caller

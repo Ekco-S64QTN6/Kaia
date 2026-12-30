@@ -98,8 +98,7 @@ def test_unlinkat_probe_is_registered_and_reaches_the_waterfall():
     assert "def _handle_delete_event" in ebpf
     assert "def get_recent_deletes" in ebpf
     assert "raw_deletes = ebpf_engine.get_recent_deletes(30)" in bridge
-    assert "/unlinkat/i" in waterfall
-    assert "UNLINKAT" in waterfall
+    assert "/unlink/i" in waterfall and "'UNLINK'" in waterfall
 
 
 def test_snapshot_includes_unlinkat_attempt_events():

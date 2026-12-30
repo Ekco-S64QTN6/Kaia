@@ -33,7 +33,7 @@ from pathlib import Path
 STATE_DIR = "/var/lib/kaia"
 HISTORY = ("security_events.db", "security_events.db-wal", "security_events.db-shm",
            "security_events.db-journal", "audit_ledger.json")
-BASELINES = ("exec_baseline.json", "conn_baseline.json", "delete_rate_baseline.json")
+BASELINES = ("exec_baseline.json", "conn_baseline.json", "delete_rate_baseline.json", "kernel_baseline.json")
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS security_events (
         event_id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, type TEXT NOT NULL, source TEXT NOT NULL,

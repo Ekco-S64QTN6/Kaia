@@ -540,6 +540,7 @@ def serialize_snapshot(
 
     return {
         "timestamp_iso": now_iso,
+        "stale": dict(getattr(snap, "stale", None) or {}),
         "timestamp_unix": snap.snapshot_time,
         "lps": round(snap.lps, 2),
         "lps_scale": round(snap.lps_scale, 2),
@@ -907,6 +908,7 @@ class KaiaWebBridge:
     async def _broadcast_loop(self) -> None:
         """Periodic broadcast loop pushing snapshots to all active WebSockets."""
         loop = asyncio.get_running_loop()
+        self._broadcast_problem = ""
         while not self._stop_event.is_set():
             if self.ws_clients:
                 try:
@@ -924,7 +926,10 @@ class KaiaWebBridge:
 
                     await self._broadcast(payload_str)
                 except Exception as e:
-                    logger.debug("Error during telemetry broadcast: %s", e)
+                    # The page stops moving; its own clock tells the viewer (app.js).
+                    if str(e) != self._broadcast_problem:
+                        self._broadcast_problem = str(e)
+                        logger.exception("Could not send a snapshot to the HUD")
 
             await asyncio.sleep(TELEMETRY_BROADCAST_INTERVAL_SEC)
 

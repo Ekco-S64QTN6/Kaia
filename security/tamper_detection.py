@@ -44,6 +44,7 @@ class TamperDetector:
         # filepath -> the observed state that fired (hash, or "missing").
         self._fired = {}
         self._unreadable = {}
+        self._shadows = set()
         self._normal_health = ("degraded", "baseline not established")
         # Timestamps of recent lockdown triggers, for the circuit breaker.
         self._lockdown_times = []
@@ -74,6 +75,7 @@ class TamperDetector:
             os.path.join(workspace, "scripts", "kaia_notify.py"),
             os.path.join(workspace, "scripts", "kaia_package_attest.py"),
             os.path.join(workspace, "scripts", "kaia_vuln_check.py"),
+            os.path.join(workspace, "scripts", "kaia_aur_check.py"),
             os.path.join(workspace, "scripts", "kaia_restore_blocks.py"),
             os.path.join(workspace, "scripts", "kaia_reset_history.py"),
             os.path.join(workspace, "scripts", "kaia-lockdown.sh"),
@@ -374,17 +376,47 @@ class TamperDetector:
         self._normal_health = state, detail
         control_health.report("tamper_detection", state, detail,
                               heartbeat_interval=TAMPER_CHECK_INTERVAL)
+        self._look_for_shadows()
         if self.privilege_watch is not None:
-            blind = list(getattr(self.privilege_watch, "blind_paths", []) or [])
-            if blind:
-                control_health.report("privilege_watch", "degraded",
-                                      "cannot read (changes go unseen): " + ", ".join(blind))
-            else:
-                control_health.report("privilege_watch", "active", "alert-only; checked with each integrity pass")
+            self._report_privilege_watch()
         elif os.environ.get("KAIA_PRIVILEGE_WATCH", "1").strip().lower() in ("0", "false", "no"):
             control_health.report("privilege_watch", "off", "disabled (KAIA_PRIVILEGE_WATCH=0)")
         else:
             control_health.report("privilege_watch", "failed", "did not start; see the journal")
+
+    def _report_privilege_watch(self):
+        blind = list(getattr(self.privilege_watch, "blind_paths", []) or [])
+        if blind:
+            state, detail = "degraded", "cannot read (changes go unseen): " + ", ".join(blind)
+        else:
+            state, detail = "active", "alert-only; checked with each integrity pass"
+        control_health.report("privilege_watch", state, detail, heartbeat_interval=TAMPER_CHECK_INTERVAL)
+
+    def _look_for_shadows(self):
+        """Files that Python would load instead of a system module of the same name.
+
+        Every protected file can be intact while ``core/json.py`` runs in the gate
+        at its next start. Alert only: the running gate has its modules already.
+        """
+        workspace = os.path.abspath(config.WORKSPACE_DIR)
+        system = set(sys.stdlib_module_names) | {"bcc", "pydantic", "pydantic_core", "yara", "requests", "watchdog"}
+        for directory in ("", "core", "security", "scripts", "sensor"):
+            place = os.path.join(workspace, directory) if directory else workspace
+            try:
+                names = os.listdir(place)
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(place, name)
+                stem = name.split(".", 1)[0]
+                importable = name.endswith((".py", ".pyc", ".so")) or os.path.isdir(path)
+                if stem not in system or not importable or path in self._shadows:
+                    continue
+                self._shadows.add(path)
+                logger.critical("%s would be loaded instead of the system's %s", path, stem)
+                log_security_event(event_type="import_shadowed", source="tamper_detector", actor=path,
+                                   payload_hash=f"loaded instead of the system's {stem} at the next start",
+                                   disposition="observed", session_id="system_protection")
 
     def _start_privilege_watch(self):
         """Start the alert-only privilege watch; failures are logged, never raised.
@@ -487,8 +519,14 @@ class TamperDetector:
         if self.privilege_watch is not None:
             try:
                 self.privilege_watch.check()
+                self._report_privilege_watch()
             except Exception as e:
                 logger.error(f"Privilege watch check failed: {e}")
+                control_health.report("privilege_watch", "failed", f"last check raised: {e}")
+        try:
+            self._look_for_shadows()
+        except Exception as e:
+            logger.error(f"Could not look for planted modules: {e}")
 
     def _trigger_tamper_alert(self, filepath: str, reason: str, observed_state: str = ""):
         # Latch. The detector re-checks every 30s and the hash does not return to

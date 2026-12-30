@@ -178,7 +178,7 @@ On the owner's host expect `DEGRADED` with exit 1: `fim` (no `CAP_SYS_ADMIN`, st
 Blocking, notifications and tripwires:
 
 ```bash
-sudo /opt/kaia/scripts/kaia_drill.py; echo "exit $?"      # six lines, all ok
+sudo /opt/kaia/scripts/kaia_drill.py; echo "exit $?"      # nine lines, all ok (up to two minutes)
 systemctl --user is-active kaia-notify.service
 python3 -I /opt/kaia/scripts/kaia_notify.py --test        # a notification appears
 ```

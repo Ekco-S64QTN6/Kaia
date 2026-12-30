@@ -3,6 +3,12 @@
 This module observes pacman transactions from /var/log/pacman.log.
 It never runs package-manager commands or automatically blocks upgrades. First
 startup establishes a cursor at EOF so historical installs are not re-reported.
+
+Each package that arrives is also looked at: whether it came from a signed
+repository (``package_unsigned``), and whether its install script, or a pacman
+hook, runs something no package has a reason to (``package_script_suspicious``,
+the way the June 2026 AUR packages fetched their malware). By then the script
+has run; scripts/kaia_aur_check.py asks the same questions before.
 """
 
 import hashlib
@@ -13,13 +19,11 @@ import re
 import stat
 import tempfile
 import threading
-import time
-from pathlib import Path
 from typing import Optional
 
 import config
 from security.db import log_security_event
-from security import control_health
+from security import control_health, recipe_check
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +34,10 @@ MAX_LINE_BYTES = 16 * 1024
 # reached 476 package actions, and 11 of 432 transactions exceeded the old cap
 # of 256, each of which was dropped from the ledger whole (found 2026-11-14).
 MAX_PENDING_PACKAGES = 4096
+
+LOCAL_DB = "/var/lib/pacman/local"
+HOOK_DIRS = ("/usr/share/libalpm/hooks", "/usr/share/libalpm/scripts", "/etc/pacman.d/hooks")
+MAX_SCRIPT_BYTES = 1024 * 1024
 
 _ALPM_PREFIX = re.compile(r"^\[([^\]]+)\]\s+\[ALPM\]\s+(.*)$")
 _PACKAGE_ACTION = re.compile(
@@ -48,6 +56,8 @@ class PacmanLogMonitor:
         cursor_path: Optional[str] = None,
         poll_interval: float = 5.0,
         max_bytes_per_poll: int = MAX_BYTES_PER_POLL,
+        local_db: str = LOCAL_DB,
+        hook_dirs=HOOK_DIRS,
     ):
         self.log_path = os.path.abspath(
             log_path or os.environ.get("KAIA_PACMAN_LOG_PATH", DEFAULT_LOG_PATH)
@@ -55,6 +65,8 @@ class PacmanLogMonitor:
         self.cursor_path = os.path.abspath(
             cursor_path or os.path.join(str(config.STATE_DIR), "pacman-log.cursor.json")
         )
+        self.local_db, self.hook_dirs = local_db, tuple(hook_dirs)
+        self._scripts_looked_at = False
         self.poll_interval = max(0.25, float(poll_interval))
         self.max_bytes_per_poll = max(4096, min(int(max_bytes_per_poll), 16 * MAX_BYTES_PER_POLL))
         self._stop = threading.Event()
@@ -64,6 +76,7 @@ class PacmanLogMonitor:
         self._cursor_error = False
         self._missing_warned = False
         self.last_problem = None
+        self._told_scripts = []
         self._load_cursor()
 
     def _load_cursor(self):
@@ -110,6 +123,10 @@ class PacmanLogMonitor:
             skipping = state.get("skip_to_newline", False)
             if not isinstance(skipping, bool):
                 raise ValueError("invalid line continuation flag")
+            told = state.get("told_scripts", [])
+            if not isinstance(told, list) or not all(isinstance(t, str) for t in told):
+                raise ValueError("invalid list of reported scripts")
+            self._told_scripts = told[-1000:]
             self._cursor = {
                 "device": state["device"],
                 "inode": state["inode"],
@@ -135,7 +152,7 @@ class PacmanLogMonitor:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 fd = -1
-                json.dump(self._cursor, f, separators=(",", ":"), sort_keys=True)
+                json.dump(dict(self._cursor, told_scripts=self._told_scripts), f, separators=(",", ":"), sort_keys=True)
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
@@ -181,7 +198,70 @@ class PacmanLogMonitor:
             )
         self._cursor["transaction_start"] = None
         self._cursor["pending"] = []
+        try:
+            self._look_at_packages(pending, f"pacman:{session}")
+        except Exception as exc:
+            # A bonus on top of the record above: it must not hold the log back.
+            logger.error("Could not look at the packages of a transaction: %s", exc)
         return len(pending)
+
+    # --- what arrived ---
+    @staticmethod
+    def _read(path: str) -> str:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            return f.read(MAX_SCRIPT_BYTES)
+
+    def _look_at_packages(self, pending: list, session: str) -> None:
+        """Signature and install script of each package that came with a transaction."""
+        for item in pending:
+            if item["operation"] == "removed":
+                continue
+            version = item["version"].rsplit(" -> ", 1)[-1]
+            directory = os.path.join(self.local_db, f'{item["package"]}-{version}')
+            try:
+                record = self._read(os.path.join(directory, "desc"))
+            except OSError:
+                continue              # replaced or removed again since
+            validation = re.search(r"^%VALIDATION%\n((?:\S+\n?)+)", record, re.M)
+            if validation and "pgp" not in validation.group(1).split():
+                self._emit("package_unsigned", f'{item["package"]} ({_SAFE_VERSION.sub("?", version)[:128]})',
+                           "no repository signature: built here (AUR) or installed from a file", session)
+            self._look_at_script(os.path.join(directory, "install"), item["package"], session)
+        self._look_at_hooks(session)
+
+    def _look_at_hooks(self, session: str) -> None:
+        for directory in self.hook_dirs:
+            try:
+                names = sorted(os.listdir(directory))
+            except OSError:
+                continue
+            for name in names:
+                self._look_at_script(os.path.join(directory, name), f"pacman hook {name}", session)
+
+    def _look_at_script(self, path: str, what: str, session: str) -> None:
+        try:
+            text = self._read(path)
+        except OSError:
+            return
+        findings = [f for f in recipe_check.check_text(text, path, recipe_check.ROOT) if f.level == recipe_check.STOP]
+        if not findings:
+            return
+        key = hashlib.sha256(text.encode()).hexdigest()
+        if key in self._told_scripts:
+            return
+        self._told_scripts = (self._told_scripts + [key])[-1000:]
+        logger.critical("Install script of %s: %s (line %d)", what, findings[0].why, findings[0].line)
+        self._emit("package_script_suspicious", what, f"{findings[0].why}: {findings[0].text}"[:300], session)
+
+    def look_at_installed(self) -> None:
+        """Every install script and hook that is already here, once per start."""
+        told = len(self._told_scripts)
+        for name in sorted(os.listdir(self.local_db)):
+            self._look_at_script(os.path.join(self.local_db, name, "install"), name.rsplit("-", 2)[0], "pacman_monitor")
+        self._look_at_hooks("pacman_monitor")
+        if len(self._told_scripts) != told and self._cursor is not None:
+            self._save_cursor()
 
     def _consume_line(self, raw_line: bytes) -> int:
         """Update transaction state and return the number of events emitted."""
@@ -204,9 +284,8 @@ class PacmanLogMonitor:
             return emitted
 
         if "transaction failed" in message.lower() or "failed to commit transaction" in message.lower():
-            self._cursor["transaction_start"] = None
-            self._cursor["pending"] = []
-            return 0
+            # Pacman does not undo what it did before the failure.
+            return self._finish_transaction(incomplete=True)
 
         if message == "transaction completed":
             return self._finish_transaction(incomplete=False)
@@ -375,6 +454,12 @@ class PacmanLogMonitor:
         reported = "unset"
         while not self._stop.is_set():
             self.poll_once()
+            if not self._scripts_looked_at:
+                self._scripts_looked_at = True
+                try:
+                    self.look_at_installed()
+                except Exception as exc:
+                    logger.error("Could not look at the installed packages' scripts: %s", exc)
             problem = getattr(self, "last_problem", None)
             if problem != reported:
                 # Report only on change: a poll that cannot read the log is not "active".

@@ -1,15 +1,11 @@
 import os
-import sys
 import time
 import stat
 import socket
-import struct
 import ctypes
-import sqlite3
 import hashlib
 import logging
 import threading
-import subprocess
 import config
 from security.db import log_security_event
 from security import control_health
@@ -165,6 +161,7 @@ class HoneypotCoordinator:
             p for p in os.environ.get("KAIA_CANARY_PATHS", "").split(":") if p.strip()
         ]
         self.active_canary_paths = []
+        self._watched = {}
         # Only files exclusively created by this coordinator may be cleaned up.
         self._managed_decoys = {}
         
@@ -377,7 +374,44 @@ class HoneypotCoordinator:
             control_health.report("decoy_listeners", "active",
                                   f"{len(listeners)} listeners in namespace '{self.ns_name}'")
 
+        self._watched = {path: self._identity(path) for path in watched}
+        self._health_args = (ebpf_engine, watched, inode_count)
         self._report_health(ebpf_engine, watched, inode_count)
+
+    RECHECK_SECONDS = 30
+
+    @staticmethod
+    def _identity(path: str):
+        """What the kernel probe recognises a file by, or None when it is gone.
+
+        The canaries are bound into the gate's own view of the file system. That
+        keeps showing the old file after somebody replaced it outside; only its
+        link count, now 0, tells.
+        """
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) and st.st_nlink else None
+
+    def _recheck_watched(self, ebpf_engine) -> None:
+        """A bait file that was replaced has a new inode, and the watch is on the old one."""
+        for path, before in list(self._watched.items()):
+            now = self._identity(path)
+            if now == before:
+                continue
+            self._watched[path] = now
+            if now is None:
+                detail = "gone or replaced; restart kaia-policy-gate to watch the new file"
+            elif ebpf_engine.register_honeypot_inodes([path]):
+                detail = "replaced; the new file is watched now"
+            else:
+                self._watched[path] = None
+                detail = "replaced, and the new file cannot be watched"
+            logger.warning("Bait file %s: %s", path, detail)
+            log_security_event(event_type="honeypot_file_replaced", source="honeypot_coordinator", actor=path,
+                               payload_hash=detail, disposition="observed", session_id="system_protection")
+            self._report_health(*self._health_args)
 
     def _report_health(self, ebpf_engine, watched, inode_count) -> None:
         """File decoys and canaries are only watched through the eBPF probes."""
@@ -402,6 +436,10 @@ class HoneypotCoordinator:
             degraded = degraded or inode_count < len(watched)
         if missing > 0:
             parts.append(f"{missing} could not be prepared (see the journal)")
+        lost = [path for path in watched if self._watched.get(path) is None]
+        if lost:
+            parts.append(f"no longer watched: {', '.join(lost)}")
+            degraded = True
         if not can_see_peers():
             parts.append("alert only: this unit cannot tie a reader to an address, so reads block nobody")
         control_health.report("honeypot", "degraded" if degraded else "active",
@@ -509,9 +547,16 @@ class HoneypotCoordinator:
         return dict(self.status)
 
     def _check_ebpf_honeypots(self, ebpf_engine):
+        checked = time.monotonic()
         while not self.stop_event.is_set():
             time.sleep(1.0)
             control_health.heartbeat("honeypot")
+            if time.monotonic() - checked >= self.RECHECK_SECONDS:
+                checked = time.monotonic()
+                try:
+                    self._recheck_watched(ebpf_engine)
+                except Exception as e:
+                    logger.error("Could not check the bait files: %s", e)
             try:
                 hits = ebpf_engine.get_honeypot_hits()
             except Exception as e:

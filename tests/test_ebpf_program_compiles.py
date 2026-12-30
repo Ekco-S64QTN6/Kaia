@@ -38,6 +38,8 @@ stub = '''
 struct kaia_tp_args {
     u64 __pad; int __syscall_nr; int dfd;
     const char *filename; const char *pathname; int flags; int data_loc_filename;
+    unsigned int taints; int data_loc_name; int cmd; void *uattr;
+    int newstate; u16 sport; u16 family; u8 saddr[4]; u8 saddr_v6[16];
 };
 '''
 src = re.sub(r"TRACEPOINT_PROBE\((\w+), (\w+)\)",
@@ -52,7 +54,8 @@ except Exception as e:
     print("BCC-RESULT:", e)
 """
 
-STUB_FIELDS = {"filename", "pathname", "flags", "data_loc_filename"}
+STUB_FIELDS = {"filename", "pathname", "flags", "data_loc_filename", "taints", "data_loc_name", "cmd", "uattr",
+               "newstate", "sport", "family", "saddr", "saddr_v6"}
 
 
 def _bcc_available() -> bool:
