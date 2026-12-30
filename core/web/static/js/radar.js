@@ -122,6 +122,15 @@ class NetworkRadarCanvas {
     const cx = w / 2, cy = h / 2 + 4;
     const r = Math.max(10, Math.min(w * 0.46, h * 0.44));
 
+    // Everything written so far: [left, right, middle]. Labels keep clear of it.
+    const placed = [];
+    const write = (text, x, y) => {
+      const wide = ctx.measureText(text).width;
+      const left = ctx.textAlign === 'center' ? x - wide / 2 : x;
+      placed.push([left, left + wide, y]);
+      ctx.fillText(text, x, y);
+    };
+
     // Rings are last-seen age: 5 min, 1 h, 24 h (log scale).
     ctx.lineWidth = 1;
     ctx.font = '9px ui-monospace, monospace';
@@ -130,7 +139,7 @@ class NetworkRadarCanvas {
       ctx.strokeStyle = 'rgba(0, 240, 255, 0.22)';
       ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI * 2); ctx.stroke();
       ctx.fillStyle = 'rgba(114, 131, 164, 0.9)';
-      ctx.fillText(label, cx + 3, cy - rr + 10);
+      write(label, cx + 3, cy - rr + 10);
     }
 
     // Sectors are how a device was discovered.
@@ -143,7 +152,7 @@ class NetworkRadarCanvas {
       const am = a0 + span / 2;
       ctx.fillStyle = 'rgba(0, 240, 255, 0.55)';
       ctx.textAlign = 'center';
-      ctx.fillText(name, cx + Math.cos(am) * (r + 2), cy + Math.sin(am) * (r + 2) + 3);
+      write(name, cx + Math.cos(am) * (r + 14), cy + Math.sin(am) * (r + 2) + 3);
     });
     ctx.textAlign = 'left';
 
@@ -155,8 +164,14 @@ class NetworkRadarCanvas {
       ctx.fill();
     }
 
+    ctx.fillStyle = '#7fd8ff';
+    ctx.textAlign = 'center';
+    write('THIS HOST', cx, cy + 14);
+    ctx.fillStyle = this.gateOffline ? '#ff3860' : '#7283a4';
+    write(this.gateOffline ? 'GATE OFFLINE' : 'ring = last seen · sector = how discovered', cx, h - 3);
+    ctx.textAlign = 'left';
+
     const now = Date.now();
-    const placed = [];
     const plot = (ip, label, sector, ageSec, kind) => {
       const idx = Math.max(0, sectors.indexOf(sector));
       const a0 = -Math.PI / 2 + idx * span;
@@ -173,13 +188,14 @@ class NetworkRadarCanvas {
       ctx.fillStyle = color;
       ctx.beginPath(); ctx.arc(x, y, kind === 'block' ? 4 : 3.2, 0, Math.PI * 2); ctx.fill();
       ctx.restore();
-      // Labels: skip one that would overlap an earlier label.
-      const tx = Math.max(2, Math.min(w - 92, x + 6)), ty = Math.max(10, Math.min(h - 4, y + 3));
-      if (placed.some(([px, py]) => Math.abs(px - tx) < 70 && Math.abs(py - ty) < 10)) return;
-      placed.push([tx, ty]);
+      // Labels: to the right of the dot, else to its left, else none.
       ctx.font = '10px ui-monospace, monospace';
+      const wide = ctx.measureText(label).width, ty = Math.max(10, Math.min(h - 4, y + 3));
+      const free = [x + 7, x - 7 - wide].find((tx) => tx > 1 && tx + wide < w - 1
+        && !placed.some(([l, right, py]) => tx < right + 4 && tx + wide > l - 4 && Math.abs(py - ty) < 11));
+      if (free === undefined) return;
       ctx.fillStyle = kind === 'block' ? '#ff8aa0' : '#c6f7d8';
-      ctx.fillText(label, tx, ty);
+      write(label, free, ty);
     };
     const ageOf = (when) => {
       const t = Date.parse(when || '');
@@ -196,19 +212,12 @@ class NetworkRadarCanvas {
       .sort((a, b) => ageOf(a.last_seen) - ageOf(b.last_seen))      // newest labels win
       .slice(0, 40)
       .forEach((a) => plot(a.ip, shortName(a), NetworkRadarCanvas.sectorOf(a.detection_vector), ageOf(a.last_seen), 'asset'));
-    this.blocks.slice(0, 8).forEach((b) => plot(b.ip, `${b.ip} BLOCKED`, 'OTHER', ageOf(b.timestamp || b.time), 'block'));
+    this.blocks.slice(0, 8).forEach((b) => plot(b.ip, `${b.ip} BLOCKED`, 'OTHER', ageOf(b.blocked_at), 'block'));
 
     ctx.fillStyle = '#00f0ff';
     ctx.shadowBlur = 8; ctx.shadowColor = '#00f0ff';
     ctx.beginPath(); ctx.arc(cx, cy, 3.5, 0, Math.PI * 2); ctx.fill();
     ctx.shadowBlur = 0;
-    ctx.font = '9px ui-monospace, monospace';
-    ctx.fillStyle = '#7fd8ff';
-    ctx.textAlign = 'center';
-    ctx.fillText('THIS HOST', cx, cy + 14);
-    ctx.fillStyle = this.gateOffline ? '#ff3860' : '#7283a4';
-    ctx.fillText(this.gateOffline ? 'GATE OFFLINE' : 'ring = last seen · sector = how discovered', cx, h - 3);
-    ctx.textAlign = 'left';
   }
 }
 NetworkRadarCanvas.SECTORS = ['ARP', 'mDNS', 'SSDP', 'LLMNR', 'NBNS', 'OTHER'];

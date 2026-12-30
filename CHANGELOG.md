@@ -53,6 +53,9 @@ the attacks of 2026: the poisoned AUR packages with their eBPF rootkit, VoidLink
   of the source shows that. The gate now reads compiled code from its own folder under `/run` only.
 - `lockdown` typed in the web console ran at once. It now asks, as the terminal dashboard does.
 - A sensor that could not open a port, or lost contacts, still counted as fully working.
+- **The HUD's process waterfall never drew an event.** It compared the time of day with the seconds since
+  the page was opened. Its header went on counting. The radar put every blocked address at the 24-hour
+  edge, because it read a field that does not exist. Both are now tested by running the scripts.
 
 **After deploying:** the program, connection and deletion baselines learn again for seven days,
 because they now learn full paths. The new kernel baseline learns in the same time.
