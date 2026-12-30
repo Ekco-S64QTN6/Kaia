@@ -45,6 +45,7 @@ EVENT_LEVELS: Dict[str, Tuple[str, str]] = {
     "privilege_config_changed": ("medium", "a privilege-granting file changed"),
     "secret_exposure": ("critical", "a credential appears in Kaia's logs, state or deployed tree"),
     "exec_unusual_location": ("high", "a never-seen executable ran from /tmp, /dev/shm, a home directory or a place that is not here"),
+    "exec_unusual_more": ("low", "another new program from a temporary folder that was already reported today"),
     "exec_fileless": ("high", "a program ran from memory, with no file on any disk"),
     "exec_first_seen": ("low", "an executable this host had not run before"),
     "net_shell_first_seen": ("high", "a shell or interpreter connected out on a port it had never used"),

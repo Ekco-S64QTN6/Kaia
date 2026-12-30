@@ -187,6 +187,9 @@ From a full review against the live host. Tests named below guard each.
 - **A display's collector survives a failed round** (`kaia_dashboard.Collector`), unknown is `None`, and
   the HUD measures the time since the last snapshot itself. `tests/test_unknown_is_not_zero.py`.
 - **`kaia-lockdown.sh` locks down with every argument except exactly `--check`.**
+- **One alarm per temporary folder and day** (`behaviour_baseline.work_folder`), decided by the owner. It
+  covers only named folders below `/tmp` and `/var/tmp`, by their exact name, with a rate cap of its own;
+  every program is still recorded. Do not widen it to `/dev/shm`, the home directory or loose files.
 - The new watches only report. Like the privilege watch they never call `trigger_lockdown`.
 
 ## Reviewed and correct — do not "fix"
