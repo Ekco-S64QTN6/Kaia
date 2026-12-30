@@ -23,7 +23,7 @@ class SyscallWaterfallCanvas {
       });
       this.resize();
     }
-    requestAnimationFrame((now) => this.frame(now));
+    requestAnimationFrame(() => this.frame());
   }
 
   resize() {
@@ -68,9 +68,10 @@ class SyscallWaterfallCanvas {
     this.inspectorEl.textContent = `${stamp} · ${nearest.syscall || 'process event'} · PID ${nearest.pid ?? '?'} · ${nearest.comm || 'unknown'} · ${nearest.filename || ''}`;
   }
 
-  frame(nowMs) {
-    if (!document.hidden) this.draw(nowMs / 1000);
-    requestAnimationFrame((next) => this.frame(next));
+  frame() {
+    // The events carry the time of day; a frame's own time counts from when the page opened.
+    if (!document.hidden) this.draw(Date.now() / 1000);
+    requestAnimationFrame(() => this.frame());
   }
 
   draw(now) {

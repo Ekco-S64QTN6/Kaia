@@ -43,6 +43,7 @@ tests=(
   tests/test_watch_repairs.py
   tests/test_recipe_check.py
   tests/test_unknown_is_not_zero.py
+  tests/test_hud_canvases_draw.py
   tests/test_web_bridge.py
   tests/test_web_bridge_guards.py
   tests/test_tier5_security.py
