@@ -88,3 +88,57 @@ def test_bpf_program_compiles_against_local_kernel_headers():
     # Past the front end, an unprivileged BCC fails creating the first map.
     assert "BCC-RESULT:" in out, out[-4000:]
     assert re.search(r"could not open bpf map: \w+, error: Operation not permitted", out), out[-4000:]
+
+
+def test_ipv4_connect_entry_reads_the_requested_endpoint(tmp_path):
+    """Exercise the actual probe body before the socket has a destination."""
+    import shutil
+    from security.ebpf_telemetry import bpf_text
+
+    if not shutil.which("cc"):
+        pytest.skip("C compiler unavailable")
+    structure = bpf_text.split("struct tcp_connect_event_t {", 1)[1].split("};", 1)[0]
+    probe = bpf_text.split("int probe_tcp_v4_connect(", 1)[1].split("int probe_tcp_retransmit_skb(", 1)[0]
+    harness = r"""
+#include <arpa/inet.h>
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint16_t u16;
+typedef uint32_t u32;
+struct pt_regs;
+struct sock { struct { u32 skc_daddr; u16 skc_dport; } __sk_common; };
+#define bpf_probe_read_kernel(dst, n, src) (memcpy(dst, src, n), 0)
+#define bpf_get_current_pid_tgid() (9ULL << 32)
+#define bpf_get_current_comm(p, n) memset(p, 0, n)
+#define bpf_ntohs ntohs
+#define count_drop(i) assert(0)
+struct tcp_connect_event_t {""" + structure + r"""};
+static struct tcp_connect_event_t result;
+static unsigned count;
+static int emit(struct tcp_connect_event_t *event, size_t n, int flags) {
+    result = *event;
+    count++;
+    return 0;
+}
+struct { int (*ringbuf_output)(struct tcp_connect_event_t *, size_t, int); }
+    tcp_connect_events = { emit };
+int probe_tcp_v4_connect(""" + probe + r"""
+int main(void) {
+    struct sock sk = {0};
+    struct sockaddr_in requested = { .sin_family = AF_INET, .sin_port = htons(8443) };
+    assert(inet_pton(AF_INET, "192.0.2.17", &requested.sin_addr) == 1);
+    struct sockaddr *addr = (struct sockaddr *)&requested;
+    probe_tcp_v4_connect(NULL, &sk, addr, sizeof requested);
+    assert(count == 1 && result.daddr == requested.sin_addr.s_addr && result.dport == 8443);
+    probe_tcp_v4_connect(NULL, &sk, addr, sizeof requested - 1);
+    requested.sin_family = AF_INET6;
+    probe_tcp_v4_connect(NULL, &sk, addr, sizeof requested);
+    assert(count == 1);
+}
+"""
+    binary = tmp_path / "connect"
+    subprocess.run(["cc", "-x", "c", "-", "-o", str(binary)], input=harness, text=True,
+                   check=True, timeout=20)
+    subprocess.run([str(binary)], cwd=tmp_path, check=True, timeout=5)

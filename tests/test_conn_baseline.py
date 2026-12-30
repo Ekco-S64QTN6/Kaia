@@ -54,3 +54,26 @@ def test_engine_skips_loopback_and_guards_the_baseline():
     assert 'logger.error("Connection baseline failed: %s", e)' in src
     gate = Path("security/policy_gate.py").read_text()
     assert "ebpf.conn_baseline = ConnBaseline(" in gate
+
+
+def test_connect_attempts_and_execs_keep_utc_time_in_other_timezones(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from security import ebpf_telemetry, telemetry_daemon
+
+    engine = SimpleNamespace(
+        get_recent_connections=lambda: [dict(pid=3, comm="test", daddr="192.0.2.1", dport=80, timestamp=0)],
+        get_recent_execs=lambda: [dict(pid=3, comm="test", filename="foo", timestamp=0)],
+    )
+    monkeypatch.setattr(ebpf_telemetry, "HAS_BCC", True)
+    monkeypatch.setattr(ebpf_telemetry.EBPFTelemetryEngine, "get_instance", lambda: engine)
+    try:
+        with monkeypatch.context() as m:
+            m.setenv("TZ", "UTC+6")
+            time.tzset()
+            conn = telemetry_daemon.get_network_connections()[0]
+            assert conn["state"] == "CONNECT_ATTEMPT"
+            assert conn["timestamp"] == "1970-01-01T00:00:00Z"
+            assert telemetry_daemon.get_process_lifecycle_events()[0]["timestamp"] == conn["timestamp"]
+    finally:
+        time.tzset()

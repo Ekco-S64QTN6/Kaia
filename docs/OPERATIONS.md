@@ -88,6 +88,15 @@ curses pane show only the last two kinds, from the last 24 hours. Rows of the ol
 drops included, and are ignored. Not seen: credentials overwritten in place without
 `commit_creds()`, and capability-only gains.
 
+## Outbound TCP observations
+
+The eBPF probe reads the requested IPv4 destination at entry to
+[`tcp_v4_connect`](https://github.com/torvalds/linux/blob/v6.18/net/ipv4/tcp_ipv4.c#L209-L241).
+The event records an attempt. A successful handshake requires separate evidence.
+The baseline learns process and port pairs and skips loopback. Old observations
+with unset destinations are unchanged. After upgrading, newly visible ports can
+produce first-seen alerts. IPv6 and UDP are outside this probe's coverage.
+
 ## Installed-content attestation (alert only)
 
 Every 6 hours the gate re-checks the files that grant or exercise privilege against what

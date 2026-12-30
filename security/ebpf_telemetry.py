@@ -107,6 +107,7 @@ bpf_text = """
 #include <uapi/linux/ptrace.h>
 #include <linux/sched.h>
 #include <linux/fs.h>
+#include <linux/in.h>
 // struct sock (tcp_v4_connect / tcp_retransmit_skb probes). Without it newer
 // kernels leave the type incomplete and the WHOLE program fails to compile,
 // which silently disabled every probe, honeypots included.
@@ -247,18 +248,21 @@ TRACEPOINT_PROBE(syscalls, sys_enter_execve) {
     return 0;
 }
 
-int probe_tcp_v4_connect(struct pt_regs *ctx, struct sock *sk) {
+int probe_tcp_v4_connect(struct pt_regs *ctx, struct sock *sk,
+                         struct sockaddr *uaddr, int addr_len) {
+    // At function entry sk does not yet contain the requested destination.
+    // The second argument is the kernel copy of the caller's sockaddr.
+    struct sockaddr_in requested = {};
+    if (addr_len < (int)sizeof(requested) ||
+        bpf_probe_read_kernel(&requested, sizeof(requested), uaddr) != 0 ||
+        requested.sin_family != AF_INET) {
+        return 0;
+    }
     struct tcp_connect_event_t data = {};
     data.pid = bpf_get_current_pid_tgid() >> 32;
     bpf_get_current_comm(&data.comm, sizeof(data.comm));
-    
-    u32 daddr = 0;
-    u16 dport = 0;
-    bpf_probe_read_kernel(&daddr, sizeof(daddr), &sk->__sk_common.skc_daddr);
-    bpf_probe_read_kernel(&dport, sizeof(dport), &sk->__sk_common.skc_dport);
-    
-    data.daddr = daddr;
-    data.dport = bpf_ntohs(dport);
+    data.daddr = requested.sin_addr.s_addr;
+    data.dport = bpf_ntohs(requested.sin_port);
     
     if (tcp_connect_events.ringbuf_output(&data, sizeof(data), 0) != 0) {
         count_drop(1);  // tcp_connect_events
@@ -723,7 +727,7 @@ class EBPFTelemetryEngine:
 
     def _handle_tcp_connect(self, cpu, data, size):
         event = self.bpf["tcp_connect_events"].event(data)
-        daddr_str = socket.inet_ntoa(struct.pack("<I", event.daddr))
+        daddr_str = socket.inet_ntoa(struct.pack("=I", event.daddr))
         comm = event.comm.decode("utf-8", "ignore")
         from security.telemetry_sanitizer import sanitize_telemetry
         raw = {"pid": str(event.pid), "comm": comm, "ip": daddr_str, "port": str(event.dport)}
@@ -751,8 +755,8 @@ class EBPFTelemetryEngine:
 
     def _handle_tcp_retransmit(self, cpu, data, size):
         event = self.bpf["tcp_retransmit_events"].event(data)
-        saddr_str = socket.inet_ntoa(struct.pack("<I", event.saddr))
-        daddr_str = socket.inet_ntoa(struct.pack("<I", event.daddr))
+        saddr_str = socket.inet_ntoa(struct.pack("=I", event.saddr))
+        daddr_str = socket.inet_ntoa(struct.pack("=I", event.daddr))
         from security.telemetry_sanitizer import sanitize_telemetry
         raw = {
             "ip": saddr_str, "port": str(event.sport),

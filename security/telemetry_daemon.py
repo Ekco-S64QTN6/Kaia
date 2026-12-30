@@ -14,7 +14,7 @@ from security.db import log_security_event
 logger = logging.getLogger(__name__)
 
 def get_network_connections() -> list:
-    """Returns active network connections from eBPF, falling back to psutil if disabled."""
+    """Return recent connect attempts, or current socket states from psutil."""
     try:
         from security.ebpf_telemetry import EBPFTelemetryEngine, HAS_BCC
         if HAS_BCC:
@@ -28,8 +28,8 @@ def get_network_connections() -> list:
                         "port": str(c["dport"]),
                         "pid": str(c["pid"]),
                         "comm": c["comm"],
-                        "state": "ESTABLISHED",
-                        "timestamp": datetime.fromtimestamp(c["timestamp"]).isoformat() + "Z"
+                        "state": "CONNECT_ATTEMPT",
+                        "timestamp": datetime.fromtimestamp(c["timestamp"], UTC).isoformat().replace("+00:00", "Z")
                     })
                 return formatted
     except Exception as e:
@@ -39,9 +39,6 @@ def get_network_connections() -> list:
     connections = []
     try:
         for conn in psutil.net_connections(kind='inet'):
-            laddr = f"{conn.laddr.ip}:{conn.laddr.port}" if conn.laddr else ""
-            raddr = f"{conn.raddr.ip}:{conn.raddr.port}" if conn.raddr else ""
-            
             # Map pid to process name if possible
             comm = ""
             if conn.pid:
@@ -76,7 +73,7 @@ def get_process_lifecycle_events() -> list:
                         "pid": str(e["pid"]),
                         "comm": e["comm"],
                         "path": e["filename"],
-                        "timestamp": datetime.fromtimestamp(e["timestamp"]).isoformat() + "Z"
+                        "timestamp": datetime.fromtimestamp(e["timestamp"], UTC).isoformat().replace("+00:00", "Z")
                     })
                 return formatted
     except Exception as e:
