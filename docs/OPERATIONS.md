@@ -156,8 +156,11 @@ file that runs, not the name a thread gave itself. UDP is outside these probes' 
 
 `sched_process_exec` reports a program after the kernel has started it, with its parent. A name
 that a shell tried and did not find is not reported. Executables outside the package directories
-that were never seen before are `exec_first_seen` or `exec_unusual_location`. A program without a
-file (`memfd_create`, or deleted before it ran) is `exec_fileless`, high, at every new name.
+that were never seen before are `exec_first_seen` or `exec_unusual_location`. The second is high and
+is given once a day for each folder directly below `/tmp` or `/var/tmp`; further new programs from
+that folder are `exec_unusual_more`, low, and still in the event history. So a program dropped into a
+folder that already raised an alarm today is recorded without a new one: when an alarm names a folder
+you do not know, look at the whole folder. A program without a file (`memfd_create`, or deleted before it ran) is `exec_fileless`, high, at every new name.
 
 The same probes report a kernel module being loaded, a BPF program being loaded, the first use of
 io_uring by a program (it can read and connect without the system calls other probes watch) and a new

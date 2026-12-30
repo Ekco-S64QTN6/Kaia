@@ -120,3 +120,64 @@ def test_a_full_baseline_is_degraded_not_active(monkeypatch):
         b.observe(f"/usr/bin/{name}", "sh", 1)
     state, detail = b.health()
     assert state == "degraded" and "full" in detail
+
+
+def _reporting(clock):
+    events = []
+    b = bb.ExecBaseline(None, log_event=lambda **kw: events.append((kw["event_type"], kw["payload_hash"])),
+                        clock=clock, learning_seconds=0)
+    return b, events
+
+
+def test_a_temporary_folder_is_one_alarm_a_day_and_every_program_is_still_recorded():
+    clock = Clock(1_000_000.0)
+    b, events = _reporting(clock)
+    assert b.observe("/tmp/build/bin/cc") == bb.EVENT_UNUSUAL
+    assert b.observe("/tmp/build/bin/ld") == bb.EVENT_UNUSUAL_MORE
+    assert b.observe("/tmp/build/deep/er/as") == bb.EVENT_UNUSUAL_MORE
+    assert b.observe("/tmp/other/bin/cc") == bb.EVENT_UNUSUAL          # another folder is another alarm
+    assert b.observe("/var/tmp/build/bin/cc") == bb.EVENT_UNUSUAL
+    assert len(events) == 5 and level_of(bb.EVENT_UNUSUAL_MORE)[0] == "low"
+    assert bb.FOLDER_QUIET_SECONDS == 86400
+    clock.t += bb.FOLDER_QUIET_SECONDS
+    assert b.observe("/tmp/build/bin/new") == bb.EVENT_UNUSUAL         # and loud again the next day
+
+
+@pytest.mark.parametrize("path", ["/tmp/{}", "/dev/shm/work/{}", "/run/user/1000/work/{}", "/home/u/work/{}",
+                                  "/root/work/{}", "/tmp/work/../{}", "/tmp//work/{}", "work/{}", "/tmp/wo\\x01rk/{}"])
+def test_only_a_plain_folder_in_tmp_goes_quiet(path):
+    b, _ = _reporting(Clock(1_000_000.0))
+    assert [b.observe(path.format(name)) for name in ("a", "b")] == [bb.EVENT_UNUSUAL] * 2
+
+
+def test_a_randomly_named_folder_is_not_covered_by_another_ones_alarm():
+    b, _ = _reporting(Clock(1_000_000.0))
+    assert b.observe("/tmp/tmpk3j9x2q1/cc") == bb.EVENT_UNUSUAL
+    assert b.observe("/tmp/tmpz8y7w6v5/payload") == bb.EVENT_UNUSUAL
+
+
+def test_a_busy_folder_cannot_use_up_the_room_for_a_real_alarm():
+    b, events = _reporting(Clock(1_000_000.0))
+    for i in range(3 * bb.MAX_REPORTS_PER_MINUTE):
+        b.observe(f"/tmp/build/t{chr(97 + i % 26)}{'x' * (i // 26)}")
+    assert b.observe("/tmp/dropper") == bb.EVENT_UNUSUAL and events[-1][1] == "/tmp/dropper"
+
+
+def test_a_folder_whose_alarm_was_not_delivered_stays_loud():
+    clock, told = Clock(1_000_000.0), []
+
+    def log(**kw):
+        told.append(kw["event_type"])
+        if len(told) == 1:
+            raise OSError("database is locked")
+
+    b = bb.ExecBaseline(None, log_event=log, clock=clock, learning_seconds=0)
+    b.observe("/tmp/build/cc")
+    assert b.observe("/tmp/build/ld") == bb.EVENT_UNUSUAL
+    # The rate cap is the other way not to be told.
+    b, _ = _reporting(clock)
+    for i in range(bb.MAX_REPORTS_PER_MINUTE):
+        b.observe(f"/usr/bin/filler{i}")
+    assert b.observe("/tmp/build/cc") is None
+    clock.t += 61
+    assert b.observe("/tmp/build/ld") == bb.EVENT_UNUSUAL

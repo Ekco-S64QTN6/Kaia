@@ -32,6 +32,11 @@ the attacks of 2026: the poisoned AUR packages with their eBPF rootkit, VoidLink
 - `kaia-lockdown.sh --check` rehearses a lockdown without changing anything, and the drill now also
   proves that a program run from memory and a new start-up file are noticed.
 
+- **One alarm per temporary folder.** The first new program in a folder below `/tmp` or `/var/tmp` is a
+  high event; the next ones from that folder within a day are `exec_unusual_more`, low. A build or a
+  test run used to raise one alarm for each program in it. Loose files in `/tmp`, `/dev/shm`,
+  `/run/user` and the home directories stay one alarm each.
+
 **What was wrong**
 
 - **An address that was blocked and released again stayed on the radar as BLOCKED for a day**, the deploy's

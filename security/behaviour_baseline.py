@@ -6,6 +6,8 @@ LEARNING_SECONDS (silently), then reports:
 
 * ``exec_unusual_location`` (high): a first-seen executable under /tmp, /var/tmp,
   /dev/shm, /run/user, a home directory, or somewhere that cannot be placed;
+* ``exec_unusual_more`` (low): the next ones from the same folder below /tmp or
+  /var/tmp within a day. A build or a test run is one alarm, not one per program;
 * ``exec_first_seen`` (low): any other first-seen executable (a new package
   binary, typically).
 
@@ -36,6 +38,11 @@ PERSIST_INTERVAL = 60.0
 UNUSUAL_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/home/", "/root/")
 EVENT_FIRST_SEEN = "exec_first_seen"
 EVENT_UNUSUAL = "exec_unusual_location"
+EVENT_UNUSUAL_MORE = "exec_unusual_more"
+# Folders below these count as one place of work. /dev/shm and /run/user do not:
+# hardly anything has a reason to run from there, so each program there is loud.
+WORK_FOLDER_ROOTS = ("/tmp/", "/var/tmp/")
+FOLDER_QUIET_SECONDS = 86400
 
 
 # Build tools (makepkg, pip, configure scripts) run executables from randomly
@@ -64,6 +71,21 @@ def classify(path: str) -> str:
     if not path.startswith("/") or "/../" in path or "\\x" in path or path.startswith(UNUSUAL_PREFIXES):
         return EVENT_UNUSUAL
     return EVENT_FIRST_SEEN
+
+
+def work_folder(path: str) -> Optional[str]:
+    """The folder directly below /tmp or /var/tmp a program ran from; None for a loose file.
+
+    The exact name, not the collapsed one of ``baseline_key``: a randomly named
+    folder must never be covered by the alarm of another one.
+    """
+    if "/../" in path or "/./" in path or "//" in path or "\\x" in path:
+        return None                       # a path that is not what it looks like stays loud
+    for root in WORK_FOLDER_ROOTS:
+        if path.startswith(root):
+            name, inside, _ = path[len(root):].partition("/")
+            return root + name if inside and name else None
+    return None
 
 
 class ExecBaseline:
@@ -97,6 +119,8 @@ class ExecBaseline:
         self._dirty = False
         self._last_persist = 0.0
         self._window = (0.0, 0)
+        self._quiet_window = (0.0, 0)
+        self._folders = {}                # work folder -> when its alarm was given; a restart forgets it
         self.suppressed = 0
         self.reported_today = 0
         self.full = False
@@ -160,7 +184,12 @@ class ExecBaseline:
                 return None
             event_type = self.judge(path)
             now = self._clock()
-            start, count = self._window
+            folder = work_folder(path) if event_type == EVENT_UNUSUAL else None
+            if folder is not None and 0 <= now - self._folders.get(folder, float("-inf")) < FOLDER_QUIET_SECONDS:
+                event_type = EVENT_UNUSUAL_MORE
+            # Counted apart, so that a busy folder cannot use up the room for a real alarm.
+            window = "_quiet_window" if event_type == EVENT_UNUSUAL_MORE else "_window"
+            start, count = getattr(self, window)
             if now - start >= 60:
                 start, count = now, 0
             if count >= MAX_REPORTS_PER_MINUTE:
@@ -168,12 +197,16 @@ class ExecBaseline:
                 # next time it appears. Learning it here let a burst of 30 novel
                 # paths a minute hide whatever ran after them, for good.
                 self.suppressed += 1
-                self._window = (start, count)
+                setattr(self, window, (start, count))
                 return None
             self.known.add(key)
             self._dirty = True
-            self._window = (start, count + 1)
+            setattr(self, window, (start, count + 1))
             self.reported_today += 1
+            if folder is not None and event_type == EVENT_UNUSUAL:
+                self._folders = {name: at for name, at in self._folders.items()
+                                 if 0 <= now - at < FOLDER_QUIET_SECONDS}
+                self._folders[folder] = now
         actor = f"{comm} (PID {pid}, started by {parent})" if parent else f"{comm} (PID {pid})"
         if event_type in WARN_EVENTS:
             logger.warning("First-seen %s: %s (%s)", event_type, path, actor)
@@ -185,6 +218,9 @@ class ExecBaseline:
                 payload_hash=path[:300], disposition="observed", session_id="system_protection")
         except Exception as e:
             logger.error("Could not record %s: %s", event_type, e)
+            if folder is not None and event_type == EVENT_UNUSUAL:
+                with self._lock:
+                    self._folders.pop(folder, None)      # nobody was told, so the next one is loud
         return event_type
 
     NOUN = "executables"
